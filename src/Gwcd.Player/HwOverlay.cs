@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.Runtime.InteropServices;
 using Gwcd.Core.Protocol;
 
@@ -23,6 +23,10 @@ internal static unsafe partial class HwOverlay
     private static bool _cpuOn = true, _gpuOn = true, _ramOn = false;
     private static float _cpuX = 240f, _cpuY = 90f, _gpuX = 240f, _gpuY = 390f, _ramX = 240f, _ramY = 240f;
     private static string _cpuFmt = "CPU {v}%", _gpuFmt = "GPU {v}%", _ramFmt = "RAM {v}%";
+    private static bool _customTextEnabled, _customTextBold = true;
+    private static string _customText = "", _customTextFont = "Segoe UI";
+    private static float _customTextX = 240f, _customTextY = 240f, _customTextSize = 28f;
+    private static uint _customTextColor = 0xFFFFFFFF;
     private static DateTime _lastWriteTime;
 
     public static ReadOnlySpan<byte> ProcessFrame(ReadOnlySpan<byte> jpegBytes, long nowMs)
@@ -79,6 +83,14 @@ internal static unsafe partial class HwOverlay
                 case "ramx": if (float.TryParse(v, CultureInfo.InvariantCulture, out var rx)) _ramX = rx; break;
                 case "ramy": if (float.TryParse(v, CultureInfo.InvariantCulture, out var ry)) _ramY = ry; break;
                 case "ramfmt": _ramFmt = v; break;
+                case "texto_ativo": _customTextEnabled = v.Equals("sim", StringComparison.OrdinalIgnoreCase) || v == "1"; break;
+                case "texto_conteudo": _customText = v; break;
+                case "texto_x": if (float.TryParse(v, CultureInfo.InvariantCulture, out var tx)) _customTextX = Math.Clamp(tx, 0f, 480f); break;
+                case "texto_y": if (float.TryParse(v, CultureInfo.InvariantCulture, out var ty)) _customTextY = Math.Clamp(ty, 0f, 480f); break;
+                case "texto_tamanho": if (float.TryParse(v, CultureInfo.InvariantCulture, out var tsz)) _customTextSize = Math.Clamp(tsz, 8f, 160f); break;
+                case "texto_fonte": if (!string.IsNullOrWhiteSpace(v)) _customTextFont = v.Trim(); break;
+                case "texto_negrito": _customTextBold = v.Equals("sim", StringComparison.OrdinalIgnoreCase) || v == "1"; break;
+                case "texto_cor": _customTextColor = ParseColor(v, 255, 0xFFFFFFFF); break;
                 default: ApplyOverlayKey(k, v); break;
             }
         }
@@ -92,7 +104,7 @@ internal static unsafe partial class HwOverlay
     private static void EnsureGdiPlus() { if (_gdipInit) return; var input = new GdiplusStartupInput { GdiplusVersion = 1 }; if (GdiplusStartup(out _gdipToken, ref input, IntPtr.Zero) == 0) _gdipInit = true; }
     private static ReadOnlySpan<byte> DrawOverlayOnJpeg(ReadOnlySpan<byte> srcJpeg)
     {
-        if (!_cpuOn && !_gpuOn && !_ramOn && !HasAnyExtendedEnabled()) return srcJpeg;
+        if (!_cpuOn && !_gpuOn && !_ramOn && !_customTextEnabled && !HasAnyExtendedEnabled()) return srcJpeg;
         IntPtr hMemIn = GlobalAlloc(0x0002, (nuint)srcJpeg.Length);
         if (hMemIn == IntPtr.Zero) return srcJpeg;
         srcJpeg.CopyTo(new Span<byte>((void*)GlobalLock(hMemIn), srcJpeg.Length));
@@ -123,6 +135,49 @@ internal static unsafe partial class HwOverlay
             if (_cpuOn) DrawItem(_cpuFmt.Replace("{v}", _cpuVal.ToString()), _cpuX, _cpuY);
             if (_gpuOn) DrawItem(_gpuFmt.Replace("{v}", _gpuVal.ToString()), _gpuX, _gpuY);
                         if (_ramOn) DrawItem(_ramFmt.Replace("{v}", _ramVal.ToString()), _ramX, _ramY);
+            if (_customTextEnabled && !string.IsNullOrWhiteSpace(_customText))
+            {
+                IntPtr cff = IntPtr.Zero, cfn = IntPtr.Zero, cbr = IntPtr.Zero, csf = IntPtr.Zero;
+                try
+                {
+                    fixed (char* pFam = _customTextFont) GdipCreateFontFamilyFromName(pFam, IntPtr.Zero, out cff);
+                    if (cff == IntPtr.Zero)
+                    {
+                        fixed (char* pFb = "Arial") GdipCreateFontFamilyFromName(pFb, IntPtr.Zero, out cff);
+                    }
+                    if (cff != IntPtr.Zero)
+                    {
+                        GdipCreateFont(cff, _customTextSize, _customTextBold ? 1 : 0, 2, out cfn);
+                        GdipCreateSolidFill(_customTextColor, out cbr);
+                        GdipCreateStringFormat(0, 0, out csf);
+                        if (csf != IntPtr.Zero)
+                        {
+                            GdipSetStringFormatAlign(csf, 1);
+                            GdipSetStringFormatLineAlign(csf, 1);
+                        }
+                        float boxW = 460f, boxH = Math.Max(60f, _customTextSize * 2.2f);
+                        var box = new RectF
+                        {
+                            X = _customTextX - (boxW / 2f),
+                            Y = _customTextY - (boxH / 2f),
+                            Width = boxW,
+                            Height = boxH
+                        };
+                        if (cfn != IntPtr.Zero && cbr != IntPtr.Zero)
+                        {
+                            fixed (char* pTxt = _customText)
+                                GdipDrawString(graphics, pTxt, _customText.Length, cfn, ref box, csf, cbr);
+                        }
+                    }
+                }
+                finally
+                {
+                    if (csf != IntPtr.Zero) GdipDeleteStringFormat(csf);
+                    if (cbr != IntPtr.Zero) GdipDeleteBrush(cbr);
+                    if (cfn != IntPtr.Zero) GdipDeleteFont(cfn);
+                    if (cff != IntPtr.Zero) GdipDeleteFontFamily(cff);
+                }
+            }
             DrawExtendedSensors(graphics, (txt, x, y, fam, sz, col) =>
         {
             if (string.IsNullOrEmpty(txt)) return;
@@ -268,5 +323,6 @@ private static DateTime _lastExtSample = DateTime.MinValue;
         DrawExtended((txt, x, y, fn, sz, col) => drawItem(txt, x, y, string.IsNullOrWhiteSpace(fn) ? "Segoe UI" : fn, sz, col));
     }
 }
+
 
 

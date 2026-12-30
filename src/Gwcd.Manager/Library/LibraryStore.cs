@@ -1,4 +1,4 @@
-using System.Drawing.Imaging;
+﻿using System.Drawing.Imaging;
 using Gwcd.Core.Animation;
 using Gwcd.Core.Settings;
 using Gwcd.Manager.Imaging;
@@ -12,8 +12,8 @@ public sealed record LibraryItem(string Id, string Name, string Dir, string Sour
 }
 
 /// <summary>
-/// A biblioteca de animações. Cada item guarda o arquivo original (para reconverter quando a
-/// rotação ou o enquadramento mudam), a animação pronta para a tela e uma miniatura.
+/// A biblioteca de animaÃ§Ãµes. Cada item guarda o arquivo original (para reconverter quando a
+/// rotaÃ§Ã£o ou o enquadramento mudam), a animaÃ§Ã£o pronta para a tela e uma miniatura.
 /// </summary>
 public sealed class LibraryStore(AppPaths paths)
 {
@@ -50,7 +50,7 @@ public sealed class LibraryStore(AppPaths paths)
         return new LibraryItem(id!, name, dir, source);
     }
 
-    /// <summary>Importa um arquivo. Em caso de erro não deixa item pela metade na biblioteca.</summary>
+    /// <summary>Importa um arquivo. Em caso de erro nÃ£o deixa item pela metade na biblioteca.</summary>
     public LibraryItem Add(string sourceFile, ImportOptions options, IProgress<double>? progress = null,
         CancellationToken ct = default)
     {
@@ -74,7 +74,7 @@ public sealed class LibraryStore(AppPaths paths)
         }
     }
 
-    /// <summary>Reconverte a partir do original (após mudar rotação/enquadramento).</summary>
+    /// <summary>Reconverte a partir do original (apÃ³s mudar rotaÃ§Ã£o/enquadramento).</summary>
     public void Build(LibraryItem item, ImportOptions options, IProgress<double>? progress = null,
         CancellationToken ct = default)
     {
@@ -90,8 +90,8 @@ public sealed class LibraryStore(AppPaths paths)
 
     /// <summary>
     /// Troca um arquivo que o player pode estar lendo. File.Move com overwrite falha com o destino
-    /// aberto; já apagar funciona (o player abre com FileShare.Delete) e, no Windows 10/11, libera o
-    /// nome na hora. O player continua lendo a versão antiga até receber o reload.
+    /// aberto; jÃ¡ apagar funciona (o player abre com FileShare.Delete) e, no Windows 10/11, libera o
+    /// nome na hora. O player continua lendo a versÃ£o antiga atÃ© receber o reload.
     /// </summary>
     internal static void ReplaceOpenFile(string source, string destination)
     {
@@ -99,10 +99,24 @@ public sealed class LibraryStore(AppPaths paths)
         File.Move(source, destination);
     }
 
-    public void Remove(string id)
+    public LibraryItem Rename(string id, string newName)
     {
         if (!LibraryId.IsValid(id))
             throw new ArgumentException("Id inválido.", nameof(id));
+        var clean = new string(newName.Trim().Where(c => !Path.GetInvalidFileNameChars().Contains(c)).ToArray());
+        if (string.IsNullOrWhiteSpace(clean))
+            throw new ArgumentException("Nome inválido.", nameof(newName));
+        var dir = paths.ItemDir(id);
+        if (!Directory.Exists(dir))
+            throw new DirectoryNotFoundException($"Item não encontrado: {id}");
+        File.WriteAllText(Path.Combine(dir, NameFile), clean);
+        return TryRead(id) ?? throw new InvalidOperationException("Falha ao reler item.");
+    }
+
+    public void Remove(string id)
+    {
+        if (!LibraryId.IsValid(id))
+            throw new ArgumentException("Id invÃ¡lido.", nameof(id));
         TryDeleteDir(paths.ItemDir(id));
     }
 
@@ -128,3 +142,4 @@ public sealed class LibraryStore(AppPaths paths)
         }
     }
 }
+

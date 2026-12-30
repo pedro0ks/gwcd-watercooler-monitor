@@ -1,4 +1,4 @@
-using System.ComponentModel;
+﻿using System.ComponentModel;
 using System.Drawing.Drawing2D;
 using Gwcd.Core.Settings;
 
@@ -20,8 +20,8 @@ internal static class Theme
     private static readonly Dictionary<(float, FontStyle), Font> Fonts = [];
 
     /// <summary>
-    /// Fontes em cache: são usadas em todo OnPaint e cada uma segura um recurso GDI. Com trava porque
-    /// os testes criam controles em várias threads ao mesmo tempo (o app em si só usa a thread da UI).
+    /// Fontes em cache: sÃ£o usadas em todo OnPaint e cada uma segura um recurso GDI. Com trava porque
+    /// os testes criam controles em vÃ¡rias threads ao mesmo tempo (o app em si sÃ³ usa a thread da UI).
     /// </summary>
     public static Font Font(float size, FontStyle style = FontStyle.Regular)
     {
@@ -34,7 +34,7 @@ internal static class Theme
     }
 }
 
-/// <summary>Pré-visualização redonda, como a tela do cooler. Anima GIFs com o ImageAnimator.</summary>
+/// <summary>PrÃ©-visualizaÃ§Ã£o redonda, como a tela do cooler. Anima GIFs com o ImageAnimator.</summary>
 internal sealed class RoundPreview : Control
 {
     private Image? _image;
@@ -42,6 +42,9 @@ internal sealed class RoundPreview : Control
 
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public FitMode Fit { get; set; } = FitMode.Fill;
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)] public float OffsetX { get; set; }
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)] public float OffsetY { get; set; }
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)] public float Scale { get; set; } = 1f;
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public string Placeholder { get; set; } = "";
 
@@ -101,11 +104,15 @@ internal sealed class RoundPreview : Control
             using var clip = new GraphicsPath();
             clip.AddEllipse(circle);
             g.SetClip(clip);
-            var scale = Fit == FitMode.Fill
+            var baseScale = Fit == FitMode.Fill
                 ? Math.Max((float)d / _image.Width, (float)d / _image.Height)
                 : Math.Min((float)d / _image.Width, (float)d / _image.Height);
-            float w = _image.Width * scale, h = _image.Height * scale;
-            g.DrawImage(_image, circle.X + (d - w) / 2, circle.Y + (d - h) / 2, w, h);
+            var effScale = baseScale * Math.Clamp(Scale, 0.1f, 3.0f);
+            float w = _image.Width * effScale, h = _image.Height * effScale;
+            float ratioVis = d / 480f;
+            float dx = circle.X + (d - w) / 2f + OffsetX * ratioVis;
+            float dy = circle.Y + (d - h) / 2f + OffsetY * ratioVis;
+            g.DrawImage(_image, dx, dy, w, h);
             g.ResetClip();
         }
         else if (Placeholder.Length > 0)
@@ -130,7 +137,7 @@ internal sealed class RoundPreview : Control
 }
 
 /// <summary>
-/// Um item da biblioteca: miniatura redonda + nome. Clique toca na tela; o "×" no canto remove.
+/// Um item da biblioteca: miniatura redonda + nome. Clique toca na tela; o "Ã—" no canto remove.
 /// </summary>
 internal sealed class Tile : Control
 {
@@ -144,13 +151,13 @@ internal sealed class Tile : Control
     private bool _hoverRemove;
     private bool _isCurrent;
 
-    /// <summary>Clique no cartão (fora do "×"): tocar este item, ou abrir arquivos no cartão de adicionar.</summary>
+    /// <summary>Clique no cartÃ£o (fora do "Ã—"): tocar este item, ou abrir arquivos no cartÃ£o de adicionar.</summary>
     public event EventHandler? Activated;
 
-    /// <summary>Clique no "×" do canto.</summary>
+    /// <summary>Clique no "Ã—" do canto.</summary>
     public event EventHandler? RemoveRequested;
 
-    /// <summary>Área do botão de remover; vazia no cartão de adicionar, que não tem o que remover.</summary>
+    /// <summary>Ãrea do botÃ£o de remover; vazia no cartÃ£o de adicionar, que nÃ£o tem o que remover.</summary>
     public Rectangle RemoveBounds => IsAddButton
         ? Rectangle.Empty
         : new Rectangle(Width - RemoveSize - RemoveMargin, RemoveMargin, RemoveSize, RemoveSize);
@@ -202,7 +209,7 @@ internal sealed class Tile : Control
             HandleLeftClick(e.Location);
     }
 
-    /// <summary>Decide se o clique em <paramref name="point"/> é para remover ou para tocar.</summary>
+    /// <summary>Decide se o clique em <paramref name="point"/> Ã© para remover ou para tocar.</summary>
     internal void HandleLeftClick(Point point)
     {
         if (RemoveBounds.Contains(point))
@@ -254,7 +261,7 @@ internal sealed class Tile : Control
             DrawRemoveButton(g);
     }
 
-    /// <summary>"×" sempre visível, discreto; vermelho quando o mouse está sobre ele.</summary>
+    /// <summary>"Ã—" sempre visÃ­vel, discreto; vermelho quando o mouse estÃ¡ sobre ele.</summary>
     private void DrawRemoveButton(Graphics g)
     {
         var r = RemoveBounds;
@@ -293,7 +300,7 @@ internal sealed class Tile : Control
 }
 
 /// <summary>
-/// Cabeçalho da biblioteca: botão encostado à direita e a dica ocupando só o espaço à esquerda dele,
+/// CabeÃ§alho da biblioteca: botÃ£o encostado Ã  direita e a dica ocupando sÃ³ o espaÃ§o Ã  esquerda dele,
 /// quebrando linha quando falta largura (janela estreita ou escala de tela maior que 100%).
 /// </summary>
 internal static class HeaderLayout
@@ -309,8 +316,8 @@ internal static class HeaderLayout
     {
         button.Location = new Point(header.Width - button.Width - RightMargin, ButtonTop);
 
-        // AutoSize com largura máxima: o rótulo quebra em linhas em vez de passar por baixo do botão.
-        // Sem espaço útil ao lado do botão, a dica desce para baixo dele e usa a largura toda.
+        // AutoSize com largura mÃ¡xima: o rÃ³tulo quebra em linhas em vez de passar por baixo do botÃ£o.
+        // Sem espaÃ§o Ãºtil ao lado do botÃ£o, a dica desce para baixo dele e usa a largura toda.
         var beside = button.Left - Gap - hint.Left;
         if (beside >= MinHintWidth)
         {
@@ -334,7 +341,7 @@ internal static class RowLayout
 {
     /// <summary>
     /// Centraliza <paramref name="items"/> na altura de <paramref name="reference"/>. Calculado a
-    /// partir das alturas reais, e não de margens fixas, para continuar alinhado com outra escala
+    /// partir das alturas reais, e nÃ£o de margens fixas, para continuar alinhado com outra escala
     /// de tela ou quando o texto quebra em duas linhas.
     /// </summary>
     public static void CenterOn(Control reference, params Control[] items)
@@ -347,3 +354,5 @@ internal static class RowLayout
         }
     }
 }
+
+

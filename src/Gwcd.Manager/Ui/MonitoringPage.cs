@@ -3,7 +3,7 @@ using static Gwcd.Manager.Ui.Widgets;
 
 namespace Gwcd.Manager.Ui;
 
-internal sealed class MonitoringPage : Panel
+internal sealed partial class MonitoringPage : Panel
 {
     private readonly string _overlayPath;
     private readonly Button _btnActive = new() { Width = 360, Height = 38 };
@@ -31,6 +31,8 @@ internal sealed class MonitoringPage : Panel
 
     private readonly ScreenCanvas _canvas;
     private bool _loading;
+    private readonly CheckBox _chkGrid = new() { Text = "Grade", AutoSize = true, ForeColor = Theme.Text, Checked = true };
+    private readonly Button _btnTransparent = new() { Text = "Fundo Transparente", Height = 30, FlatStyle = FlatStyle.Flat };
     private readonly System.Windows.Forms.Timer _saveTimer = new() { Interval = 200 };
 
     public MonitoringPage(Action onClose)
@@ -75,18 +77,24 @@ internal sealed class MonitoringPage : Panel
         var btnCenter = new Button(); StyleButton(btnCenter, "Centralizar X", primary: false); btnCenter.Width = 120; btnCenter.Height = 30; btnCenter.Margin = new Padding(10, 0, 0, 0);
         btnCenter.Click += (_, _) => { _cpuX = 240; _gpuX = 240; _ramX = 240; _canvas.Invalidate(); SaveToFile(); };
         r3.Controls.Add(btnCenter);
+        _btnTransparent.Click += (_, _) => { _numAlpha.Value = 0; _canvas.Invalidate(); SaveToFile(); };
+        _chkGrid.CheckedChanged += (_, _) => _canvas.Invalidate();
+        r3.Controls.Add(_btnTransparent); r3.Controls.Add(_chkGrid);
         rightCol.Controls.Add(r3);
         var rItems = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight, WrapContents = false };
         void AddItemBox(CheckBox chk, TextBox fmt) { var p = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = new Padding(0, 0, 16, 0) }; chk.Font = Theme.Font(9.5f, FontStyle.Bold); p.Controls.Add(chk); p.Controls.Add(fmt); rItems.Controls.Add(p); }
         AddItemBox(_chkCpu, _txtCpuFmt); AddItemBox(_chkGpu, _txtGpuFmt); AddItemBox(_chkRam, _txtRamFmt);
         rightCol.Controls.Add(rItems);
 
+        InitExtendedSensorControls(rightCol);
         body.Controls.Add(rightCol);
         root.Controls.Add(body);
         Controls.Add(root);
 
         _saveTimer.Tick += (_, _) => { _saveTimer.Stop(); FlushToFile(); };
         LoadFromFile();
+        foreach (var c in new[] { _chkGpuPower, _chkGpuTemp, _chkCpuTemp }) c.CheckedChanged += (_, _) => { _canvas.Invalidate(); SaveToFile(); };
+        foreach (var tb in new[] { _txtGpuPowerFmt, _txtGpuTempFmt, _txtCpuTempFmt }) tb.TextChanged += (_, _) => { _canvas.Invalidate(); SaveToFile(); };
         foreach (var c in new[] { _chkBold, _chkCpu, _chkGpu, _chkRam }) c.CheckedChanged += (_, _) => { _canvas.Invalidate(); SaveToFile(); };
         foreach (var n in new[] { _numSize, _numW, _numH, _numAlpha }) n.ValueChanged += (_, _) => { _canvas.Invalidate(); SaveToFile(); };
         foreach (var tb in new[] { _txtCpuFmt, _txtGpuFmt, _txtRamFmt }) tb.TextChanged += (_, _) => { _canvas.Invalidate(); SaveToFile(); };
@@ -102,6 +110,7 @@ internal sealed class MonitoringPage : Panel
         string txtHex = $"#{_btnTxtColor.BackColor.R:X2}{_btnTxtColor.BackColor.G:X2}{_btnTxtColor.BackColor.B:X2}";
         string bgHex = $"#{_btnBgColor.BackColor.R:X2}{_btnBgColor.BackColor.G:X2}{_btnBgColor.BackColor.B:X2}";
         string s = $"Ativo={(_isActive ? "sim" : "nao")}\r\nFonte={_cmbFont.SelectedItem}\r\nTamanho={_numSize.Value}\r\nNegrito={(_chkBold.Checked ? "sim" : "nao")}\r\nLarguraFundo={_numW.Value}\r\nAlturaFundo={_numH.Value}\r\nCorTexto={txtHex}\r\nCorFundo={bgHex}\r\nOpacidadeFundo={_numAlpha.Value}\r\nCpuAtivo={(_chkCpu.Checked ? "sim" : "nao")}\r\nCpuX={_cpuX}\r\nCpuY={_cpuY}\r\nCpuFmt={_txtCpuFmt.Text}\r\nGpuAtivo={(_chkGpu.Checked ? "sim" : "nao")}\r\nGpuX={_gpuX}\r\nGpuY={_gpuY}\r\nGpuFmt={_txtGpuFmt.Text}\r\nRamAtivo={(_chkRam.Checked ? "sim" : "nao")}\r\nRamX={_ramX}\r\nRamY={_ramY}\r\nRamFmt={_txtRamFmt.Text}\r\n";
+        s += BuildExtendedOverlayLines();
         try { Directory.CreateDirectory(Path.GetDirectoryName(_overlayPath)!); var tmp = _overlayPath + ".tmp"; File.WriteAllText(tmp, s); File.Move(tmp, _overlayPath, overwrite: true); } catch { }
     }
 
@@ -138,6 +147,7 @@ internal sealed class MonitoringPage : Panel
                     case "ramx": if (int.TryParse(v, out var rx)) _ramX = Math.Clamp(rx, 0, 480); break;
                     case "ramy": if (int.TryParse(v, out var ry)) _ramY = Math.Clamp(ry, 0, 480); break;
                     case "ramfmt": _txtRamFmt.Text = v; break;
+                    default: ApplyExtendedOverlayKey(k, v); break;
                 }
             }
         }
@@ -163,11 +173,13 @@ internal sealed class MonitoringPage : Panel
             var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Theme.Background);
             using var circleBg = new SolidBrush(Color.FromArgb(22, 24, 28));
+            
             using var border = new Pen(Color.FromArgb(80, 85, 95), 2);
             g.FillEllipse(circleBg, 2, 2, Width - 5, Height - 5);
             g.DrawEllipse(border, 2, 2, Width - 5, Height - 5);
 
             float scale = Width / 480f;
+            if (_p._chkGrid.Checked) { using var gp = new Pen(Color.FromArgb(45, 255, 255, 255), 1f); using var cp = new Pen(Color.FromArgb(95, 88, 166, 255), 1f); for (int gPos = 60; gPos < 480; gPos += 60) { float v = gPos * scale; g.DrawLine(gp, v, 0, v, Height); g.DrawLine(gp, 0, v, Width, v); } float mid = 240f * scale; g.DrawLine(cp, mid, 0, mid, Height); g.DrawLine(cp, 0, mid, Width, mid); }
             using var font = new Font(_p._cmbFont.SelectedItem?.ToString() ?? "Segoe UI", (float)_p._numSize.Value * scale, _p._chkBold.Checked ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel);
             using var bgBrush = new SolidBrush(Color.FromArgb((int)_p._numAlpha.Value, _p._btnBgColor.BackColor));
             using var txtBrush = new SolidBrush(_p._btnTxtColor.BackColor);
@@ -186,6 +198,9 @@ internal sealed class MonitoringPage : Panel
             DrawNode(_p._chkCpu.Checked, _p._txtCpuFmt.Text.Replace("{v}", "25"), _p._cpuX, _p._cpuY);
             DrawNode(_p._chkGpu.Checked, _p._txtGpuFmt.Text.Replace("{v}", "40"), _p._gpuX, _p._gpuY);
             DrawNode(_p._chkRam.Checked, _p._txtRamFmt.Text.Replace("{v}", "55"), _p._ramX, _p._ramY);
+            DrawNode(_p.GpuPowerEnabled, _p.GpuPowerFormat.Replace("{v:0.0}", "18.5").Replace("{v}", "18.5"), _p.GpuPowerX, _p.GpuPowerY);
+            DrawNode(_p.GpuTempEnabled, _p.GpuTempFormat.Replace("{v}", "47"), _p.GpuTempX, _p.GpuTempY);
+            DrawNode(_p.CpuTempEnabled, _p.CpuTempFormat.Replace("{v}", "52"), _p.CpuTempX, _p.CpuTempY);
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
@@ -195,6 +210,9 @@ internal sealed class MonitoringPage : Panel
             if (Hit(_p._chkCpu.Checked, _p._cpuX, _p._cpuY) == 1) _dragTarget = 1;
             else if (Hit(_p._chkGpu.Checked, _p._gpuX, _p._gpuY) == 1) _dragTarget = 2;
             else if (Hit(_p._chkRam.Checked, _p._ramX, _p._ramY) == 1) _dragTarget = 3;
+            else if (Hit(_p.GpuPowerEnabled, _p.GpuPowerX, _p.GpuPowerY) == 1) _dragTarget = 4;
+            else if (Hit(_p.GpuTempEnabled, _p.GpuTempX, _p.GpuTempY) == 1) _dragTarget = 5;
+            else if (Hit(_p.CpuTempEnabled, _p.CpuTempX, _p.CpuTempY) == 1) _dragTarget = 6;
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
@@ -206,9 +224,19 @@ internal sealed class MonitoringPage : Panel
             if (_dragTarget == 1) { _p._cpuX = nx; _p._cpuY = ny; }
             else if (_dragTarget == 2) { _p._gpuX = nx; _p._gpuY = ny; }
             else if (_dragTarget == 3) { _p._ramX = nx; _p._ramY = ny; }
+            else if (_dragTarget == 4) { _p.GpuPowerX = nx; _p.GpuPowerY = ny; }
+            else if (_dragTarget == 5) { _p.GpuTempX = nx; _p.GpuTempY = ny; }
+            else if (_dragTarget == 6) { _p.CpuTempX = nx; _p.CpuTempY = ny; }
             Invalidate();
         }
 
         protected override void OnMouseUp(MouseEventArgs e) { if (_dragTarget != 0) { _dragTarget = 0; _p.SaveToFile(); } }
     }
 }
+
+
+
+
+
+
+

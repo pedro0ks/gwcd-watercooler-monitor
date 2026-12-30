@@ -1,4 +1,5 @@
-﻿using Gwcd.Core.Ipc;
+﻿using System.Globalization;
+using Gwcd.Core.Ipc;
 using Gwcd.Core.Localization;
 using Gwcd.Core.Player;
 using Gwcd.Core.Settings;
@@ -38,6 +39,18 @@ internal sealed class MainForm : Form
     private readonly System.Windows.Forms.Timer _statusTimer = new() { Interval = 1500 };
     private readonly ContextMenuStrip _tileMenu = new();
     private bool _busy;
+    private Point _dragStart;
+    private float _dragOriginX, _dragOriginY;
+    private bool _draggingPreview;
+    private float _mediaOffsetXVal, _mediaOffsetYVal, _mediaScaleVal = 1f;
+    private Label? _framingBadge;
+    private bool _previewWired;
+    private CheckBox? _textEnabled;
+    private TextBox? _textInput;
+    private NumericUpDown? _textX, _textY, _textSize;
+    private string _textFontName = "Segoe UI";
+    private bool _textFontBold = true;
+    private Color _textColor = Color.White;
 
     /// <summary>
     /// Preenchido quando a janela fecha para reabrir em outro idioma: os textos sÃ£o montados uma vez,
@@ -148,11 +161,13 @@ internal sealed class MainForm : Form
         _currentName.TextAlign = ContentAlignment.MiddleCenter;
         _currentName.Font = Theme.Font(11, FontStyle.Bold);
         left.Controls.Add(_currentName);
+        BuildMediaAndTextControls(left);
 
         StyleButton(_stopButton, _texts.StopAnimation, primary: false);
         _stopButton.Width = 270;
         _stopButton.Click += (_, _) => Play(null);
         left.Controls.Add(_stopButton);
+        BuildMediaAndTextControls(left);
 
         // Ãrea da biblioteca
         var right = new Panel { Dock = DockStyle.Fill, Padding = new Padding(12, 20, 24, 12), BackColor = Theme.Background };
@@ -201,7 +216,41 @@ internal sealed class MainForm : Form
             if (_tileMenu.SourceControl is Tile t)
                 Play(t.ItemId);
         };
-        _tileMenu.Items.AddRange([playItem, removeItem]);
+                var renameItem = new ToolStripMenuItem("Renomear");
+        renameItem.Click += (_, _) =>
+        {
+            if (_tileMenu.SourceControl is not Tile t)
+                return;
+            using var dlg = new Form
+            {
+                Text = "Renomear mídia",
+                FormBorderStyle = FormBorderStyle.FixedDialog,
+                StartPosition = FormStartPosition.CenterParent,
+                ClientSize = new Size(340, 115),
+                MinimizeBox = false,
+                MaximizeBox = false
+            };
+            var tb = new TextBox { Text = t.Text, Left = 14, Top = 16, Width = 312 };
+            var ok = new Button { Text = "Salvar", DialogResult = DialogResult.OK, Left = 162, Top = 58, Width = 78 };
+            var cancel = new Button { Text = "Cancelar", DialogResult = DialogResult.Cancel, Left = 248, Top = 58, Width = 78 };
+            dlg.Controls.AddRange([tb, ok, cancel]);
+            dlg.AcceptButton = ok;
+            dlg.CancelButton = cancel;
+            if (dlg.ShowDialog(this) != DialogResult.OK)
+                return;
+            try
+            {
+                _library.Rename(t.ItemId, tb.Text);
+                RefreshGallery();
+                if (_settings.Current == t.ItemId)
+                    UpdateCurrent();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, ex.Message, TrayText.AppName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        };
+        _tileMenu.Items.AddRange([playItem, renameItem, removeItem]);
 
         // Biblioteca + coluna esquerda ficam num painel sÃ³, que some enquanto as configuraÃ§Ãµes estÃ£o abertas.
         _content.Controls.Add(right);
@@ -465,6 +514,264 @@ internal sealed class MainForm : Form
             MessageBox.Show(this, string.Join("\n", errors), TrayText.AppName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
 
+    private void BuildMediaAndTextControls(FlowLayoutPanel left)
+    {
+        WirePreviewFramingGestures();
+
+        var mediaBar = new FlowLayoutPanel
+        {
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            Width = 270,
+            Height = 36,
+            Margin = new Padding(0, 8, 0, 0)
+        };
+        _framingBadge = new Label
+        {
+            Text = "X: 0  Y: 0  100%",
+            ForeColor = Theme.TextMuted,
+            AutoSize = false,
+            Width = 126,
+            Height = 30,
+            TextAlign = ContentAlignment.MiddleLeft
+        };
+        var resetFraming = new Button { Text = "Reset", Width = 54, Height = 30, Margin = new Padding(0, 0, 4, 0) };
+        var applyMedia = new Button { Text = "Aplicar", Width = 78, Height = 30 };
+        resetFraming.Click += (_, _) =>
+        {
+            _mediaOffsetXVal = 0f;
+            _mediaOffsetYVal = 0f;
+            _mediaScaleVal = 1f;
+            UpdateFramingBadge();
+            _preview.Invalidate();
+        };
+        applyMedia.Click += async (_, _) => await ApplyMediaFramingAsync();
+        mediaBar.Controls.AddRange([_framingBadge, resetFraming, applyMedia]);
+
+        var textBox = new GroupBox
+        {
+            Text = "Texto na tela",
+            ForeColor = Theme.Text,
+            Width = 270,
+            Height = 152,
+            Margin = new Padding(0, 8, 0, 0)
+        };
+        _textEnabled = new CheckBox { Text = "Ativo", ForeColor = Theme.Text, Left = 10, Top = 22, Width = 68 };
+        _textInput = new TextBox { Left = 82, Top = 20, Width = 176, PlaceholderText = "Digite aqui..." };
+        _textX = new NumericUpDown { Left = 10, Top = 54, Width = 76, Minimum = 0, Maximum = 480, Value = 240 };
+        _textY = new NumericUpDown { Left = 94, Top = 54, Width = 76, Minimum = 0, Maximum = 480, Value = 240 };
+        _textSize = new NumericUpDown { Left = 178, Top = 54, Width = 80, Minimum = 8, Maximum = 160, Value = 28 };
+        var fontBtn = new Button { Text = "Fonte", Left = 10, Top = 90, Width = 120, Height = 28 };
+        var colorBtn = new Button { Text = "Cor", Left = 138, Top = 90, Width = 120, Height = 28 };
+        var saveText = new Button { Text = "Salvar texto", Left = 10, Top = 114, Width = 248, Height = 28 };
+
+        fontBtn.Click += (_, _) =>
+        {
+            using var fd = new FontDialog { Font = new Font(_textFontName, (float)(_textSize?.Value ?? 28), _textFontBold ? FontStyle.Bold : FontStyle.Regular) };
+            if (fd.ShowDialog(this) != DialogResult.OK) return;
+            _textFontName = fd.Font.Name;
+            _textFontBold = fd.Font.Bold;
+            if (_textSize is not null) _textSize.Value = Math.Clamp((decimal)Math.Round(fd.Font.Size), _textSize.Minimum, _textSize.Maximum);
+        };
+        colorBtn.Click += (_, _) =>
+        {
+            using var cd = new ColorDialog { Color = _textColor, FullOpen = true };
+            if (cd.ShowDialog(this) == DialogResult.OK) _textColor = cd.Color;
+        };
+        saveText.Click += (_, _) => SaveOverlayText();
+
+        textBox.Controls.AddRange([_textEnabled, _textInput, _textX, _textY, _textSize, fontBtn, colorBtn, saveText]);
+        left.Controls.AddRange([mediaBar, textBox]);
+        LoadOverlayTextIntoUi();
+    }
+
+    private void UpdateFramingBadge()
+    {
+        if (_framingBadge is not null)
+            _framingBadge.Text = $"X: {Math.Round(_mediaOffsetXVal)}  Y: {Math.Round(_mediaOffsetYVal)}  {Math.Round(_mediaScaleVal * 100)}%";
+    }
+
+    private void SyncPreviewFraming()
+    {
+        _preview.OffsetX = _mediaOffsetXVal;
+        _preview.OffsetY = _mediaOffsetYVal;
+        _preview.Scale = _mediaScaleVal;
+        UpdateFramingBadge();
+        _preview.Invalidate();
+    }
+
+
+    private sealed class PreviewWheelFilter(MainForm owner) : IMessageFilter
+    {
+        private const int WM_MOUSEWHEEL = 0x020A;
+
+        public bool PreFilterMessage(ref Message m)
+        {
+            if (m.Msg != WM_MOUSEWHEEL || owner.IsDisposed || !owner._preview.IsHandleCreated)
+                return false;
+
+            var screenPt = new Point((short)(m.LParam.ToInt64() & 0xFFFF), (short)((m.LParam.ToInt64() >> 16) & 0xFFFF));
+            var clientPt = owner._preview.PointToClient(screenPt);
+            if (!owner._preview.ClientRectangle.Contains(clientPt))
+                return false;
+
+            float d = Math.Min(owner._preview.Width, owner._preview.Height) - 12f;
+            float cx = owner._preview.Width / 2f;
+            float cy = owner._preview.Height / 2f;
+            float r = d / 2f;
+            float dx = clientPt.X - cx;
+            float dy = clientPt.Y - cy;
+            if (dx * dx + dy * dy > r * r)
+                return false;
+
+            short delta = (short)((m.WParam.ToInt64() >> 16) & 0xFFFF);
+            float step = delta > 0 ? 0.08f : -0.08f;
+            owner._mediaScaleVal = Math.Clamp(owner._mediaScaleVal + step, 0.1f, 3.0f);
+            owner.SyncPreviewFraming();
+            return true;
+        }
+    }
+    private void WirePreviewFramingGestures()
+    {
+        if (_previewWired) return;
+        _previewWired = true;
+        var wheelFilter = new PreviewWheelFilter(this);
+        Application.AddMessageFilter(wheelFilter);
+        Disposed += (_, _) => Application.RemoveMessageFilter(wheelFilter);
+
+        _preview.MouseDown += (_, e) =>
+        {
+            if (e.Button != MouseButtons.Left) return;
+            _draggingPreview = true;
+            _dragStart = e.Location;
+            _dragOriginX = _mediaOffsetXVal;
+            _dragOriginY = _mediaOffsetYVal;
+            _preview.Focus();
+            _preview.Capture = true;
+        };
+
+        _preview.MouseMove += (_, e) =>
+        {
+            if (!_draggingPreview) return;
+            float ratio = 480f / Math.Max(1, Math.Min(_preview.Width, _preview.Height));
+            _mediaOffsetXVal = Math.Clamp(_dragOriginX + (e.X - _dragStart.X) * ratio, -480f, 480f);
+            _mediaOffsetYVal = Math.Clamp(_dragOriginY + (e.Y - _dragStart.Y) * ratio, -480f, 480f);
+            SyncPreviewFraming();
+        };
+
+        void EndDrag()
+        {
+            if (!_draggingPreview) return;
+            _draggingPreview = false;
+            _preview.Capture = false;
+        }
+
+        _preview.MouseUp += (_, e) => { if (e.Button == MouseButtons.Left) EndDrag(); };
+        _preview.MouseCaptureChanged += (_, _) => EndDrag();
+
+        _preview.MouseWheel += (_, e) =>
+        {
+            float step = e.Delta > 0 ? 0.08f : -0.08f;
+            _mediaScaleVal = Math.Clamp(_mediaScaleVal + step, 0.1f, 3.0f);
+            SyncPreviewFraming();
+        };
+
+        _preview.DoubleClick += (_, _) =>
+        {
+            _mediaOffsetXVal = 0f;
+            _mediaOffsetYVal = 0f;
+            _mediaScaleVal = 1f;
+            SyncPreviewFraming();
+        };
+    }
+    private async Task ApplyMediaFramingAsync()
+    {
+        if (_busy || _settings.Current is null) return;
+        var item = _library.TryRead(_settings.Current);
+        if (item is null) return;
+
+        var opts = new ImportOptions
+        {
+            Rotation = _settings.Rotation,
+            Fit = _settings.Fit,
+            Quality = _settings.JpegQuality,
+            OffsetX = _mediaOffsetXVal,
+            OffsetY = _mediaOffsetYVal,
+            Scale = _mediaScaleVal
+        };
+
+        await RunBusy(async report =>
+        {
+            report("Atualizando enquadramento...", 0);
+            await Task.Run(() => _library.Build(item, opts));
+        });
+
+        _player.Apply(_settings);
+        RefreshGallery();
+        UpdateCurrent();
+    }
+
+    private string GetOverlayPath() =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GWCD", "overlay.txt");
+
+    private void LoadOverlayTextIntoUi()
+    {
+        var path = GetOverlayPath();
+        if (!File.Exists(path)) return;
+        foreach (var raw in File.ReadAllLines(path))
+        {
+            var line = raw.Trim();
+            if (line.Length == 0 || line.StartsWith('#') || !line.Contains('=')) continue;
+            var p = line.Split('=', 2);
+            var k = p[0].Trim().ToLowerInvariant();
+            var v = p[1].Trim();
+            switch (k)
+            {
+                case "texto_ativo": if (_textEnabled is not null) _textEnabled.Checked = v is "1" or "sim" or "true"; break;
+                case "texto_conteudo": if (_textInput is not null) _textInput.Text = v; break;
+                case "texto_x": if (_textX is not null && decimal.TryParse(v, NumberStyles.Any, CultureInfo.InvariantCulture, out var x)) _textX.Value = Math.Clamp(x, _textX.Minimum, _textX.Maximum); break;
+                case "texto_y": if (_textY is not null && decimal.TryParse(v, NumberStyles.Any, CultureInfo.InvariantCulture, out var y)) _textY.Value = Math.Clamp(y, _textY.Minimum, _textY.Maximum); break;
+                case "texto_tamanho": if (_textSize is not null && decimal.TryParse(v, NumberStyles.Any, CultureInfo.InvariantCulture, out var s)) _textSize.Value = Math.Clamp(s, _textSize.Minimum, _textSize.Maximum); break;
+                case "texto_fonte": if (!string.IsNullOrWhiteSpace(v)) _textFontName = v; break;
+                case "texto_negrito": _textFontBold = v is "1" or "sim" or "true"; break;
+                case "texto_cor":
+                    try { _textColor = ColorTranslator.FromHtml(v); } catch { }
+                    break;
+            }
+        }
+    }
+
+    private void SaveOverlayText()
+    {
+        var path = GetOverlayPath();
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var lines = File.Exists(path) ? File.ReadAllLines(path).ToList() : [];
+        var updates = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["texto_ativo"] = (_textEnabled?.Checked ?? false) ? "sim" : "nao",
+            ["texto_conteudo"] = (_textInput?.Text ?? "").Replace("\r", " ").Replace("\n", " "),
+            ["texto_x"] = (_textX?.Value ?? 240).ToString(CultureInfo.InvariantCulture),
+            ["texto_y"] = (_textY?.Value ?? 240).ToString(CultureInfo.InvariantCulture),
+            ["texto_tamanho"] = (_textSize?.Value ?? 28).ToString(CultureInfo.InvariantCulture),
+            ["texto_fonte"] = _textFontName,
+            ["texto_negrito"] = _textFontBold ? "sim" : "nao",
+            ["texto_cor"] = $"#{_textColor.R:X2}{_textColor.G:X2}{_textColor.B:X2}"
+        };
+
+        for (var i = 0; i < lines.Count; i++)
+        {
+            var trimmed = lines[i].Trim();
+            if (trimmed.Length == 0 || trimmed.StartsWith('#') || !trimmed.Contains('=')) continue;
+            var key = trimmed.Split('=', 2)[0].Trim();
+            if (updates.Remove(key, out var val))
+                lines[i] = $"{key}={val}";
+        }
+        foreach (var kv in updates)
+            lines.Add($"{kv.Key}={kv.Value}");
+
+        File.WriteAllLines(path, lines);
+    }
+
     private async Task RunBusy(Func<Action<string, double>, Task> work)
     {
         _busy = true;
@@ -555,4 +862,11 @@ internal sealed class MainForm : Form
         base.Dispose(disposing);
     }
 }
+
+
+
+
+
+
+
 

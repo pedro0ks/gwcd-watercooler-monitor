@@ -1,4 +1,4 @@
-using System.Drawing;
+﻿using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
@@ -13,14 +13,17 @@ public sealed record ImportOptions
     public int Width { get; init; } = 480;
     public int Height { get; init; } = 480;
 
-    /// <summary>Graus no sentido horário: 0, 90, 180 ou 270.</summary>
+    /// <summary>Graus no sentido horÃ¡rio: 0, 90, 180 ou 270.</summary>
     public int Rotation { get; init; }
+    public float OffsetX { get; init; }
+    public float OffsetY { get; init; }
+    public float Scale { get; init; } = 1f;
 
     public FitMode Fit { get; init; } = FitMode.Fill;
 
     public int Quality { get; init; } = AppSettings.DefaultJpegQuality;
 
-    /// <summary>Quadros maiores que isso são recomprimidos com qualidade menor.</summary>
+    /// <summary>Quadros maiores que isso sÃ£o recomprimidos com qualidade menor.</summary>
     public int MaxFrameBytes { get; init; } = 512 * 1024;
 
     public int MaxFrames { get; init; } = 2000;
@@ -32,8 +35,8 @@ public sealed record ImportOptions
 }
 
 /// <summary>
-/// Falha ao converter um arquivo. Guarda o texto como função do idioma: a mensagem para o usuário
-/// sai de <see cref="Describe"/>; <see cref="Exception.Message"/> fica em inglês, para diagnóstico.
+/// Falha ao converter um arquivo. Guarda o texto como funÃ§Ã£o do idioma: a mensagem para o usuÃ¡rio
+/// sai de <see cref="Describe"/>; <see cref="Exception.Message"/> fica em inglÃªs, para diagnÃ³stico.
 /// </summary>
 public sealed class ImportException(Func<Texts, string> describe, Exception? inner = null)
     : Exception(describe(Texts.English), inner)
@@ -68,14 +71,14 @@ public static class FrameImporter
             ct.ThrowIfCancellationRequested();
             if (count > 1)
                 image.SelectActiveFrame(FrameDimension.Time, i);
-            Render(image, canvas, options.Rotation, options.Fit);
+            Render(image, canvas, options.Rotation, options.Fit, options.OffsetX, options.OffsetY, options.Scale);
             frames.Add(new AnimationFrame(EncodeJpeg(canvas, options), delays[i]));
             progress?.Report((i + 1) / (double)count);
         }
         return frames;
     }
 
-    /// <summary>Primeiro quadro, já enquadrado, para miniatura e pré-visualização.</summary>
+    /// <summary>Primeiro quadro, jÃ¡ enquadrado, para miniatura e prÃ©-visualizaÃ§Ã£o.</summary>
     public static Bitmap RenderThumbnail(string path, int size, FitMode fit)
     {
         using var image = Load(path, new ImportOptions());
@@ -85,8 +88,8 @@ public static class FrameImporter
     }
 
     /// <summary>
-    /// Duração de um quadro de GIF em ms. Como os navegadores, trata 0 e 10 ms como 100 ms:
-    /// muitos GIFs gravam 0 contando com isso, e tocá-los "na velocidade máxima" fica errado.
+    /// DuraÃ§Ã£o de um quadro de GIF em ms. Como os navegadores, trata 0 e 10 ms como 100 ms:
+    /// muitos GIFs gravam 0 contando com isso, e tocÃ¡-los "na velocidade mÃ¡xima" fica errado.
     /// </summary>
     public static int NormalizeGifDelay(int centiseconds)
     {
@@ -106,7 +109,7 @@ public static class FrameImporter
         }
         catch (Exception e) when (e is OutOfMemoryException or ArgumentException or ExternalException)
         {
-            // O GDI+ lança OutOfMemoryException para arquivo de imagem inválido.
+            // O GDI+ lanÃ§a OutOfMemoryException para arquivo de imagem invÃ¡lido.
             throw new ImportException(t => t.ImportCorrupt, e);
         }
         catch (FileNotFoundException e)
@@ -141,16 +144,16 @@ public static class FrameImporter
     }
 
     /// <summary>Desenha o quadro atual da imagem no canvas, enquadrado e girado.</summary>
-    private static void Render(Image image, Bitmap canvas, int rotation, FitMode fit)
+    private static void Render(Image image, Bitmap canvas, int rotation, FitMode fit, float offsetX = 0f, float offsetY = 0f, float scaleFactor = 1f)
     {
         int w = canvas.Width, h = canvas.Height;
-        // Tamanho "lógico" antes de girar: em 90/270 largura e altura trocam.
         var sideways = rotation is 90 or 270;
         float lw = sideways ? h : w, lh = sideways ? w : h;
-        var scale = fit == FitMode.Fill
+        var baseScale = fit == FitMode.Fill
             ? Math.Max(lw / image.Width, lh / image.Height)
             : Math.Min(lw / image.Width, lh / image.Height);
-        float dw = image.Width * scale, dh = image.Height * scale;
+        var effectiveScale = baseScale * Math.Clamp(scaleFactor, 0.1f, 5f);
+        float dw = image.Width * effectiveScale, dh = image.Height * effectiveScale;
 
         using var g = Graphics.FromImage(canvas);
         g.Clear(Color.Black);
@@ -158,11 +161,11 @@ public static class FrameImporter
         g.PixelOffsetMode = PixelOffsetMode.HighQuality;
         g.CompositingQuality = CompositingQuality.HighQuality;
         g.SmoothingMode = SmoothingMode.HighQuality;
-        g.TranslateTransform(w / 2f, h / 2f);
+        g.TranslateTransform(w / 2f + offsetX, h / 2f + offsetY);
         g.RotateTransform(rotation);
 
         using var attributes = new ImageAttributes();
-        attributes.SetWrapMode(WrapMode.TileFlipXY); // evita borda escura no redimensionamento
+        attributes.SetWrapMode(WrapMode.TileFlipXY);
         var dest = new[]
         {
             new PointF(-dw / 2, -dh / 2),
@@ -190,3 +193,4 @@ public static class FrameImporter
         }
     }
 }
+

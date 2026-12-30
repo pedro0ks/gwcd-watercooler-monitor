@@ -1,0 +1,4214 @@
+﻿
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Core\Gwcd.Core.csproj ===
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Gwcd.Tests" />
+  </ItemGroup>
+
+</Project>
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Core\Animation\LcdAnimation.cs ===
+using System.Buffers.Binary;
+using Gwcd.Core.Protocol;
+using Microsoft.Win32.SafeHandles;
+
+namespace Gwcd.Core.Animation;
+
+/// <summary>
+/// Arquivo .lcdanim: os quadros jÃ¡ prontos para a tela (JPEG) e a duraÃ§Ã£o de cada um.
+/// O trabalho pesado (decodificar o GIF, redimensionar, comprimir) acontece uma vez sÃ³, na
+/// importaÃ§Ã£o; o player sÃ³ lÃª bytes do disco e manda para o USB.
+///
+/// Layout (little-endian):
+///   0  "LCDA"           4 bytes
+///   4  versÃ£o (1)       u16
+///   6  largura          u16
+///   8  altura           u16
+///  10  nÂº de quadros    u32
+///  14  Ã­ndice: por quadro { offset u32, tamanho u32, duraÃ§Ã£o ms u16, reservado u16 }
+///  ..  dados JPEG
+/// </summary>
+public static class LcdAnimationFormat
+{
+    public const ushort Version = 1;
+    public const int MaxFrames = 10_000;
+    internal const int HeaderLength = 14;
+    internal const int EntryLength = 12;
+    private static ReadOnlySpan<byte> Magic => "LCDA"u8;
+
+    public static void Write(Stream output, int width, int height, IReadOnlyList<AnimationFrame> frames)
+    {
+        if (frames.Count is 0 or > MaxFrames)
+            throw new ArgumentException($"A animaÃ§Ã£o precisa ter de 1 a {MaxFrames} quadros.", nameof(frames));
+        if (width is < 1 or > ushort.MaxValue || height is < 1 or > ushort.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(width));
+
+        var header = new byte[HeaderLength + EntryLength * frames.Count];
+        Magic.CopyTo(header);
+        BinaryPrimitives.WriteUInt16LittleEndian(header.AsSpan(4), Version);
+        BinaryPrimitives.WriteUInt16LittleEndian(header.AsSpan(6), (ushort)width);
+        BinaryPrimitives.WriteUInt16LittleEndian(header.AsSpan(8), (ushort)height);
+        BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(10), (uint)frames.Count);
+
+        long offset = header.Length;
+        for (var i = 0; i < frames.Count; i++)
+        {
+            var f = frames[i];
+            ValidateJpeg(f.Jpeg.Span, i);
+            var entry = header.AsSpan(HeaderLength + i * EntryLength);
+            BinaryPrimitives.WriteUInt32LittleEndian(entry, checked((uint)offset));
+            BinaryPrimitives.WriteUInt32LittleEndian(entry[4..], (uint)f.Jpeg.Length);
+            BinaryPrimitives.WriteUInt16LittleEndian(entry[8..], (ushort)Math.Clamp(f.DelayMs, 1, ushort.MaxValue));
+            offset += f.Jpeg.Length;
+        }
+
+        output.Write(header);
+        foreach (var f in frames)
+            output.Write(f.Jpeg.Span);
+    }
+
+    private static void ValidateJpeg(ReadOnlySpan<byte> jpeg, int index)
+    {
+        if (jpeg.Length < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8)
+            throw new ArgumentException($"O quadro {index} nÃ£o Ã© JPEG.");
+        if (jpeg.Length > LcdProtocol.MaxFrameBytes)
+            throw new ArgumentException($"O quadro {index} passa do limite de {LcdProtocol.MaxFrameBytes} bytes.");
+    }
+
+    /// <summary>
+    /// LÃª e valida sÃ³ o Ã­ndice. O arquivo vem do disco e Ã© tratado como nÃ£o confiÃ¡vel: qualquer
+    /// inconsistÃªncia vira <see cref="InvalidDataException"/>, nunca leitura fora do arquivo.
+    /// </summary>
+    public static AnimationIndex ReadIndex(ReadOnlySpan<byte> start, long fileLength)
+    {
+        if (start.Length < HeaderLength || !start[..4].SequenceEqual(Magic))
+            throw new InvalidDataException("NÃ£o Ã© um arquivo de animaÃ§Ã£o da tela.");
+        var version = BinaryPrimitives.ReadUInt16LittleEndian(start[4..]);
+        if (version != Version)
+            throw new InvalidDataException($"VersÃ£o {version} de animaÃ§Ã£o nÃ£o suportada.");
+        int width = BinaryPrimitives.ReadUInt16LittleEndian(start[6..]);
+        int height = BinaryPrimitives.ReadUInt16LittleEndian(start[8..]);
+        var count = BinaryPrimitives.ReadUInt32LittleEndian(start[10..]);
+        if (width == 0 || height == 0)
+            throw new InvalidDataException("AnimaÃ§Ã£o sem dimensÃµes.");
+        if (count is 0 or > MaxFrames)
+            throw new InvalidDataException($"NÃºmero de quadros invÃ¡lido: {count}.");
+
+        var indexEnd = HeaderLength + (long)count * EntryLength;
+        if (start.Length < indexEnd)
+            throw new InvalidDataException("Arquivo de animaÃ§Ã£o truncado.");
+
+        var entries = new FrameEntry[count];
+        for (var i = 0; i < count; i++)
+        {
+            var e = start[(int)(HeaderLength + i * EntryLength)..];
+            long offset = BinaryPrimitives.ReadUInt32LittleEndian(e);
+            int length = (int)Math.Min(BinaryPrimitives.ReadUInt32LittleEndian(e[4..]), int.MaxValue);
+            int delay = BinaryPrimitives.ReadUInt16LittleEndian(e[8..]);
+            if (offset < indexEnd || length < 4 || length > LcdProtocol.MaxFrameBytes || offset + length > fileLength)
+                throw new InvalidDataException($"Quadro {i} aponta para fora do arquivo.");
+            entries[i] = new FrameEntry(offset, length, Math.Max(delay, 1));
+        }
+        return new AnimationIndex(width, height, entries);
+    }
+
+    internal static int IndexLength(int frameCount) => HeaderLength + frameCount * EntryLength;
+}
+
+public readonly record struct AnimationFrame(ReadOnlyMemory<byte> Jpeg, int DelayMs);
+
+public readonly record struct FrameEntry(long Offset, int Length, int DelayMs);
+
+public sealed record AnimationIndex(int Width, int Height, FrameEntry[] Frames)
+{
+    public int MaxFrameLength => Frames.Max(f => f.Length);
+}
+
+/// <summary>
+/// AnimaÃ§Ã£o aberta para tocar. MantÃ©m sÃ³ o Ã­ndice na memÃ³ria; cada quadro Ã© lido do disco na
+/// hora de enviar, entÃ£o a RAM do player nÃ£o cresce com o tamanho do GIF (o cache de arquivos do
+/// Windows cuida de manter os bytes quentes).
+/// </summary>
+public sealed class LcdAnimationReader : IDisposable
+{
+    private readonly SafeFileHandle _file;
+    private readonly byte[] _buffer;
+
+    public AnimationIndex Index { get; }
+
+    private LcdAnimationReader(SafeFileHandle file, AnimationIndex index)
+    {
+        _file = file;
+        Index = index;
+        _buffer = new byte[index.MaxFrameLength];
+    }
+
+    public static LcdAnimationReader Open(string path)
+    {
+        var file = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        try
+        {
+            var length = RandomAccess.GetLength(file);
+            // Primeiro o cabeÃ§alho, para saber quantos quadros ler do Ã­ndice.
+            var head = new byte[LcdAnimationFormat.HeaderLength];
+            if (RandomAccess.Read(file, head, 0) < head.Length)
+                throw new InvalidDataException("Arquivo de animaÃ§Ã£o truncado.");
+            var count = BinaryPrimitives.ReadUInt32LittleEndian(head.AsSpan(10));
+            var indexLength = LcdAnimationFormat.IndexLength((int)Math.Min(count, LcdAnimationFormat.MaxFrames + 1));
+            var start = new byte[Math.Min(indexLength, length)];
+            var read = RandomAccess.Read(file, start, 0);
+            var index = LcdAnimationFormat.ReadIndex(start.AsSpan(0, read), length);
+            return new LcdAnimationReader(file, index);
+        }
+        catch
+        {
+            file.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>LÃª o quadro num buffer reaproveitado (vÃ¡lido atÃ© a prÃ³xima chamada).</summary>
+    public ReadOnlySpan<byte> ReadFrame(int i)
+    {
+        var e = Index.Frames[i];
+        var span = _buffer.AsSpan(0, e.Length);
+        var read = RandomAccess.Read(_file, span, e.Offset);
+        if (read != e.Length)
+            throw new InvalidDataException($"Quadro {i} truncado no disco.");
+        return span;
+    }
+
+    public void Dispose() => _file.Dispose();
+}
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Core\Ipc\PlayerIpc.cs ===
+namespace Gwcd.Core.Ipc;
+
+/// <summary>Nomes compartilhados entre o player e a janela de gerenciamento.</summary>
+public static class PlayerIpc
+{
+    /// <summary>Mutex que garante um Ãºnico player e permite Ã  janela saber se ele estÃ¡ rodando.</summary>
+    public const string SingleInstanceMutex = @"Local\GWCD.Player";
+
+    /// <summary>Evento que a janela sinaliza depois de mudar o settings.json.</summary>
+    public const string ReloadEvent = @"Local\GWCD.Reload";
+
+    /// <summary>Evento que a janela sinaliza para encerrar o player.</summary>
+    public const string StopEvent = @"Local\GWCD.Stop";
+
+    /// <summary>
+    /// TÃ­tulos possÃ­veis da janela de gerenciamento, um por idioma. O Ã­cone do player procura a
+    /// janela por eles para nÃ£o abrir duas, e o idioma pode ter mudado depois que ele comeÃ§ou.
+    /// </summary>
+    public static IEnumerable<string> ManagerWindowTitles => Gwcd.Core.Localization.Texts.All.Select(t => t.WindowTitle);
+
+    /// <summary>Avisa o player (se estiver rodando) para reler as configuraÃ§Ãµes.</summary>
+    public static void SignalReload() => Signal(ReloadEvent);
+
+    public static void SignalStop() => Signal(StopEvent);
+
+    public static bool IsPlayerRunning()
+    {
+        if (!Mutex.TryOpenExisting(SingleInstanceMutex, out var m))
+            return false;
+        m.Dispose();
+        return true;
+    }
+
+    private static void Signal(string name)
+    {
+        if (EventWaitHandle.TryOpenExisting(name, out var ev))
+            using (ev)
+                ev.Set();
+    }
+}
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Core\Localization\Texts.cs ===
+using System.Runtime.InteropServices;
+
+namespace Gwcd.Core.Localization;
+
+/// <summary>Idioma escolhido nas configuraÃ§Ãµes.</summary>
+public enum UiLanguage
+{
+    /// <summary>Segue o idioma de exibiÃ§Ã£o do Windows (portuguÃªs, espanhol; o resto vira inglÃªs).</summary>
+    System,
+    Portuguese,
+    English,
+    Spanish,
+}
+
+/// <summary>
+/// Todos os textos que o usuÃ¡rio vÃª, num idioma. Cada idioma Ã© uma instÃ¢ncia com todos os membros
+/// obrigatÃ³rios (<c>required</c>): esquecer de traduzir um texto Ã© erro de compilaÃ§Ã£o, nÃ£o um
+/// buraco na tela. Feito em C# puro (sem .resx) para funcionar igual no player Native AOT.
+/// </summary>
+public sealed partial class Texts
+{
+    public required UiLanguage Language { get; init; }
+
+    /// <summary>Nome do idioma escrito nele mesmo, para a lista de idiomas.</summary>
+    public required string NativeName { get; init; }
+
+    // ---------- janela principal ----------
+    public required string WindowTitle { get; init; }
+    public required string Subtitle { get; init; }
+    public required string SettingsButton { get; init; }
+    public required string NowOnScreen { get; init; }
+    public required string NothingPlaying { get; init; }
+    public required string StopAnimation { get; init; }
+    public required string Library { get; init; }
+    public required string LibraryHint { get; init; }
+    public required string AddGif { get; init; }
+    public required string AddGifButton { get; init; }
+    public required string MenuShowOnScreen { get; init; }
+    public required string MenuRemove { get; init; }
+    public required string PickFilesTitle { get; init; }
+    public required string PickFilesFilter { get; init; }
+    public required string NoSupportedFiles { get; init; }
+    public required Func<string, string> Converting { get; init; }
+    public required string SomeFilesFailed { get; init; }
+    public required Func<string, string> ConfirmRemove { get; init; }
+    public required Func<string, string> Removing { get; init; }
+    public required Func<int, int, string, string> ApplyingSettings { get; init; }
+
+    // ---------- importaÃ§Ã£o ----------
+    public required Func<int, int, string> ImportTooManyFrames { get; init; }
+    public required Func<string, string> ImportUnsupported { get; init; }
+    public required string ImportCorrupt { get; init; }
+    public required string ImportNotFound { get; init; }
+    public required Func<int, int, string> ImportTooLarge { get; init; }
+    public required string ImportFrameTooBig { get; init; }
+
+    // ---------- configuraÃ§Ãµes ----------
+    public required string SettingsTitle { get; init; }
+    public required string SectionImage { get; init; }
+    public required string SectionApp { get; init; }
+    public required string Rotation { get; init; }
+    public required string RotationNormal { get; init; }
+    public required string RotationUpsideDown { get; init; }
+    public required string Fit { get; init; }
+    public required string FitFill { get; init; }
+    public required string FitWhole { get; init; }
+    public required string Quality { get; init; }
+    public required string QualityMax { get; init; }
+    public required string QualityHigh { get; init; }
+    public required string QualityMedium { get; init; }
+    public required string QualityLow { get; init; }
+    public required Func<int, string> QualityCustom { get; init; }
+    public required string OnClose { get; init; }
+    public required string OnCloseKeepPlaying { get; init; }
+    public required string OnCloseStopAndExit { get; init; }
+    public required string Autostart { get; init; }
+    public required string LanguageLabel { get; init; }
+    public required string LanguageSystem { get; init; }
+    public required string Back { get; init; }
+    public required string Save { get; init; }
+
+    public required string HelpRotation { get; init; }
+    public required string HelpFit { get; init; }
+    public required string HelpQuality { get; init; }
+    public required string HelpOnClose { get; init; }
+    public required string HelpAutostart { get; init; }
+    public required string HelpLanguage { get; init; }
+
+    // ---------- estado do player (janela e Ã­cone da bandeja) ----------
+    public required string Starting { get; init; }
+    public required string PlayerStopped { get; init; }
+    public required string PlayerExited { get; init; }
+    public required string PlayerMissing { get; init; }
+    public required string UnknownState { get; init; }
+    public required Func<string, string> Playing { get; init; }
+    public required string NothingSelected { get; init; }
+    public required string AnimationDamaged { get; init; }
+    public required string AnimationOpenFailed { get; init; }
+    public required string ScreenNotFound { get; init; }
+    public required string ScreenUnexpectedReply { get; init; }
+    public required string ScreenConnectionLost { get; init; }
+
+    // ---------- erros de USB (o cÃ³digo vai no fim, para quem for investigar) ----------
+    public required string UsbTimeout { get; init; }
+    public required string UsbDisconnected { get; init; }
+    public required string UsbRejected { get; init; }
+    public required string UsbAborted { get; init; }
+    public required string UsbInUse { get; init; }
+    public required string UsbInitFailed { get; init; }
+    public required Func<string, string> UsbOther { get; init; }
+    public required Func<string, int, string> WithErrorCode { get; init; }
+
+    // ---------- menu do Ã­cone da bandeja ----------
+    public required Func<string, string> TrayOpen { get; init; }
+    public required string TrayStopAndExit { get; init; }
+
+    public static IReadOnlyList<Texts> All => [Portuguese, English, Spanish];
+
+    /// <summary>Textos do idioma escolhido; <see cref="UiLanguage.System"/> segue o Windows.</summary>
+    public static Texts For(UiLanguage language) => For(language, SystemLanguageId());
+
+    /// <param name="systemLanguageId">LANGID do idioma de exibiÃ§Ã£o do Windows.</param>
+    public static Texts For(UiLanguage language, ushort systemLanguageId) => language switch
+    {
+        UiLanguage.Portuguese => Portuguese,
+        UiLanguage.English => English,
+        UiLanguage.Spanish => Spanish,
+        _ => FromSystem(systemLanguageId),
+    };
+
+    /// <summary>
+    /// Idioma principal do LANGID (os 10 bits de baixo): qualquer variante de portuguÃªs ou de
+    /// espanhol serve; o resto cai no inglÃªs, que mais gente entende.
+    /// </summary>
+    public static Texts FromSystem(ushort languageId) => (languageId & 0x3FF) switch
+    {
+        LangPortuguese => Portuguese,
+        LangSpanish => Spanish,
+        _ => English,
+    };
+
+    private const int LangPortuguese = 0x16;
+    private const int LangSpanish = 0x0A;
+
+    /// <summary>
+    /// Pergunta ao Windows, e nÃ£o ao CultureInfo: o player Ã© publicado com InvariantGlobalization,
+    /// onde a cultura atual Ã© sempre a invariante.
+    /// </summary>
+    private static ushort SystemLanguageId() => GetUserDefaultUILanguage();
+
+    [LibraryImport("kernel32.dll")]
+    private static partial ushort GetUserDefaultUILanguage();
+}
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Core\Localization\Texts.English.cs ===
+namespace Gwcd.Core.Localization;
+
+public sealed partial class Texts
+{
+    public static readonly Texts English = new()
+    {
+        Language = UiLanguage.English,
+        NativeName = "English",
+
+        WindowTitle = "GWCD â€“ water cooler screen",
+        Subtitle = "Animations for your water cooler screen",
+        SettingsButton = "âš™  Settings",
+        NowOnScreen = "ON SCREEN NOW",
+        NothingPlaying = "Nothing playing.\nPick a GIF on the right.",
+        StopAnimation = "â–   Stop animation",
+        Library = "LIBRARY",
+        LibraryHint = "Click to show on screen  â€¢  Drag GIFs here  â€¢  Ã— removes",
+        AddGif = "Add GIF",
+        AddGifButton = "+  Add GIF",
+        MenuShowOnScreen = "Show on screen",
+        MenuRemove = "Remove from library",
+        PickFilesTitle = "Choose GIFs or images for the screen",
+        PickFilesFilter = "Animations and images|*.gif;*.png;*.jpg;*.jpeg;*.bmp|All files|*.*",
+        NoSupportedFiles = "No supported files. Use GIF, PNG, JPG or BMP.",
+        Converting = file => $"Converting {file}â€¦",
+        SomeFilesFailed = "Some files could not be added:",
+        ConfirmRemove = name => $"Remove \"{name}\" from the library?",
+        Removing = name => $"Removing {name}â€¦",
+        ApplyingSettings = (i, n, name) => $"Applying settings ({i}/{n}) {name}â€¦",
+
+        ImportTooManyFrames = (count, max) => $"The animation has {count} frames; the limit is {max}.",
+        ImportUnsupported = formats => $"Unsupported format. Use: {formats}.",
+        ImportCorrupt = "The file is not a valid image or is damaged.",
+        ImportNotFound = "File not found.",
+        ImportTooLarge = (w, h) => $"Image too large ({w}x{h}).",
+        ImportFrameTooBig = "A frame is still too large even at maximum compression.",
+
+        SettingsTitle = "Settings",
+        SectionImage = "IMAGE ON SCREEN",
+        SectionApp = "APP",
+        Rotation = "Rotation",
+        RotationNormal = "0Â° (normal)",
+        RotationUpsideDown = "180Â° (upside down)",
+        Fit = "Framing",
+        FitFill = "Fill the screen (crops the edges)",
+        FitWhole = "Show whole image (black bars)",
+        Quality = "Image quality",
+        QualityMax = "Maximum (sharpest, larger frames)",
+        QualityHigh = "High (default)",
+        QualityMedium = "Medium",
+        QualityLow = "Economy (smaller frames)",
+        QualityCustom = q => $"Custom ({q})",
+        OnClose = "When closing the window",
+        OnCloseKeepPlaying = "Keep playing (stays in the tray icon)",
+        OnCloseStopAndExit = "Stop the screen and exit",
+        Autostart = "Play automatically when the PC starts",
+        LanguageLabel = "Language",
+        LanguageSystem = "Automatic (Windows language)",
+        Back = "â†  Back",
+        Save = "Save",
+
+        HelpRotation =
+            "Rotates the image before sending it to the screen. Use it when the water cooler is " +
+            "mounted sideways or upside down and the animation looks tilted.\n\n" +
+            "0Â° is the factory position. Changing it reconverts every GIF in the library.",
+        HelpFit =
+            "Fill the screen: the animation covers the whole screen and whatever goes past the edges " +
+            "is cropped. Since the screen is round, this looks best for most GIFs.\n\n" +
+            "Show whole image: the full animation is shown, with black bars where there is space " +
+            "left. Use it when there is text or detail near the edges.\n\n" +
+            "Changing it reconverts every GIF in the library.",
+        HelpQuality =
+            "Compression of each frame sent to the screen. Higher is sharper (less blur in gradients " +
+            "and text), but each frame gets bigger and takes longer to reach the screen.\n\n" +
+            "High (default) is a good balance. Changing it reconverts every GIF in the library.",
+        HelpOnClose =
+            "Keep playing: the X only closes this window. The animation stays on the screen and GWCD " +
+            "lives in the tray icon, next to the clock, using little memory. Click the icon to come " +
+            "back.\n\n" +
+            "Stop the screen and exit: the X closes everything and the screen stops updating.",
+        HelpAutostart =
+            "When you sign in to Windows, GWCD starts in the background and plays the last animation " +
+            "you chose, without opening this window.",
+        HelpLanguage =
+            "Language of the window, the tray icon and the messages.\n\n" +
+            "Automatic follows the Windows language; if it is neither Portuguese nor Spanish, GWCD " +
+            "shows up in English.",
+
+        Starting = "Startingâ€¦",
+        PlayerStopped = "Player stopped",
+        PlayerExited = "Player closed",
+        PlayerMissing = "GWCDPlayer.exe not found",
+        UnknownState = "Unknown state",
+        Playing = size => $"Playing on the {size} screen",
+        NothingSelected = "No animation selected",
+        AnimationDamaged = "The animation file is damaged. Remove the GIF and add it again.",
+        AnimationOpenFailed = "Could not open the animation. Pick the GIF again in the library.",
+        ScreenNotFound = "Screen not found. Check that its USB cable is plugged in.",
+        ScreenUnexpectedReply = "The screen replied unexpectedly. Reconnectingâ€¦",
+        ScreenConnectionLost = "Lost the connection to the screen. Reconnectingâ€¦",
+
+        UsbTimeout = "The screen stopped responding. Unplug its USB cable and plug it back in to restart it.",
+        UsbDisconnected = "The screen was disconnected. Waiting for it to come backâ€¦",
+        UsbRejected = "The screen rejected the command. Trying againâ€¦",
+        UsbAborted = "Communication with the screen was interrupted. Trying againâ€¦",
+        UsbInUse = "The screen is being used by another program (close WebBrowserV22Port2020).",
+        UsbInitFailed = "Windows could not start talking to the screen. Unplug its USB cable and plug it back in.",
+        UsbOther = detail => $"USB communication with the screen failed: {detail}.",
+        WithErrorCode = (text, code) => $"{text} (error {code})",
+
+        TrayOpen = app => $"Open {app}",
+        TrayStopAndExit = "Stop the screen and exit",
+    };
+}
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Core\Localization\Texts.Portuguese.cs ===
+namespace Gwcd.Core.Localization;
+
+public sealed partial class Texts
+{
+    public static readonly Texts Portuguese = new()
+    {
+        Language = UiLanguage.Portuguese,
+        NativeName = "PortuguÃªs",
+
+        WindowTitle = "GWCD â€“ tela do water cooler",
+        Subtitle = "AnimaÃ§Ãµes para a tela do water cooler",
+        SettingsButton = "âš™  ConfiguraÃ§Ãµes",
+        NowOnScreen = "NA TELA AGORA",
+        NothingPlaying = "Nada tocando.\nEscolha um GIF ao lado.",
+        StopAnimation = "â–   Parar animaÃ§Ã£o",
+        Library = "BIBLIOTECA",
+        LibraryHint = "Clique para mostrar na tela  â€¢  Arraste GIFs para cÃ¡  â€¢  Ã— remove",
+        AddGif = "Adicionar GIF",
+        AddGifButton = "+  Adicionar GIF",
+        MenuShowOnScreen = "Mostrar na tela",
+        MenuRemove = "Remover da biblioteca",
+        PickFilesTitle = "Escolha GIFs ou imagens para a tela",
+        PickFilesFilter = "AnimaÃ§Ãµes e imagens|*.gif;*.png;*.jpg;*.jpeg;*.bmp|Todos os arquivos|*.*",
+        NoSupportedFiles = "Nenhum arquivo suportado. Use GIF, PNG, JPG ou BMP.",
+        Converting = file => $"Convertendo {file}â€¦",
+        SomeFilesFailed = "Alguns arquivos nÃ£o puderam ser adicionados:",
+        ConfirmRemove = name => $"Remover \"{name}\" da biblioteca?",
+        Removing = name => $"Removendo {name}â€¦",
+        ApplyingSettings = (i, n, name) => $"Aplicando configuraÃ§Ãµes ({i}/{n}) {name}â€¦",
+
+        ImportTooManyFrames = (count, max) => $"A animaÃ§Ã£o tem {count} quadros; o limite Ã© {max}.",
+        ImportUnsupported = formats => $"Formato nÃ£o suportado. Use: {formats}.",
+        ImportCorrupt = "O arquivo nÃ£o Ã© uma imagem vÃ¡lida ou estÃ¡ corrompido.",
+        ImportNotFound = "Arquivo nÃ£o encontrado.",
+        ImportTooLarge = (w, h) => $"Imagem grande demais ({w}x{h}).",
+        ImportFrameTooBig = "Um quadro ficou grande demais mesmo com compressÃ£o mÃ¡xima.",
+
+        SettingsTitle = "ConfiguraÃ§Ãµes",
+        SectionImage = "IMAGEM NA TELA",
+        SectionApp = "APLICATIVO",
+        Rotation = "RotaÃ§Ã£o",
+        RotationNormal = "0Â° (normal)",
+        RotationUpsideDown = "180Â° (de cabeÃ§a para baixo)",
+        Fit = "Enquadramento",
+        FitFill = "Preencher a tela (corta as bordas)",
+        FitWhole = "Mostrar inteira (bordas pretas)",
+        Quality = "Qualidade da imagem",
+        QualityMax = "MÃ¡xima (mais nÃ­tida, quadros maiores)",
+        QualityHigh = "Alta (padrÃ£o)",
+        QualityMedium = "MÃ©dia",
+        QualityLow = "EconÃ´mica (quadros menores)",
+        QualityCustom = q => $"Personalizada ({q})",
+        OnClose = "Ao fechar a janela",
+        OnCloseKeepPlaying = "Continuar tocando (fica no Ã­cone da bandeja)",
+        OnCloseStopAndExit = "Parar a tela e sair",
+        Autostart = "Tocar automaticamente ao ligar o PC",
+        LanguageLabel = "Idioma",
+        LanguageSystem = "AutomÃ¡tico (idioma do Windows)",
+        Back = "â†  Voltar",
+        Save = "Salvar",
+
+        HelpRotation =
+            "Gira a imagem antes de mandar para a tela. Use quando o water cooler estÃ¡ montado de lado " +
+            "ou de cabeÃ§a para baixo e a animaÃ§Ã£o aparece torta.\n\n" +
+            "0Â° Ã© a posiÃ§Ã£o de fÃ¡brica. Mudar reconverte todos os GIFs da biblioteca.",
+        HelpFit =
+            "Preencher a tela: a animaÃ§Ã£o ocupa a tela toda e o que passar das bordas Ã© cortado. Como " +
+            "a tela Ã© redonda, Ã© o que fica melhor na maioria dos GIFs.\n\n" +
+            "Mostrar inteira: a animaÃ§Ã£o aparece completa, com faixas pretas onde sobrar espaÃ§o. Use " +
+            "quando houver texto ou detalhes perto das bordas.\n\n" +
+            "Mudar reconverte todos os GIFs da biblioteca.",
+        HelpQuality =
+            "CompressÃ£o de cada quadro enviado Ã  tela. Mais alta fica mais nÃ­tida (menos borrÃµes em " +
+            "degradÃªs e textos), mas cada quadro fica maior e leva mais tempo para chegar Ã  tela.\n\n" +
+            "Alta (padrÃ£o) Ã© um bom equilÃ­brio. Mudar reconverte todos os GIFs da biblioteca.",
+        HelpOnClose =
+            "Continuar tocando: o X fecha sÃ³ esta janela. A animaÃ§Ã£o segue na tela e o GWCD fica no " +
+            "Ã­cone da bandeja, perto do relÃ³gio, usando pouca memÃ³ria. Clique no Ã­cone para voltar.\n\n" +
+            "Parar a tela e sair: o X encerra tudo e a tela para de ser atualizada.",
+        HelpAutostart =
+            "Quando vocÃª entra no Windows, o GWCD comeÃ§a em segundo plano e jÃ¡ toca a Ãºltima " +
+            "animaÃ§Ã£o escolhida, sem abrir esta janela.",
+        HelpLanguage =
+            "Idioma da janela, do Ã­cone da bandeja e das mensagens.\n\n" +
+            "AutomÃ¡tico segue o idioma do Windows; se ele nÃ£o for portuguÃªs nem espanhol, o GWCD " +
+            "aparece em inglÃªs.",
+
+        Starting = "Iniciandoâ€¦",
+        PlayerStopped = "Player parado",
+        PlayerExited = "Player encerrado",
+        PlayerMissing = "GWCDPlayer.exe nÃ£o encontrado",
+        UnknownState = "Estado desconhecido",
+        Playing = size => $"Tocando na tela {size}",
+        NothingSelected = "Nenhuma animaÃ§Ã£o selecionada",
+        AnimationDamaged = "O arquivo da animaÃ§Ã£o estÃ¡ danificado. Remova o GIF e adicione de novo.",
+        AnimationOpenFailed = "NÃ£o foi possÃ­vel abrir a animaÃ§Ã£o. Escolha o GIF de novo na biblioteca.",
+        ScreenNotFound = "Tela nÃ£o encontrada. Confira se o cabo USB dela estÃ¡ conectado.",
+        ScreenUnexpectedReply = "A tela respondeu de forma inesperada. Reconectandoâ€¦",
+        ScreenConnectionLost = "A conexÃ£o com a tela caiu. Reconectandoâ€¦",
+
+        UsbTimeout = "A tela parou de responder. Desconecte e reconecte o cabo USB dela para religÃ¡-la.",
+        UsbDisconnected = "A tela foi desconectada. Esperando ela voltarâ€¦",
+        UsbRejected = "A tela recusou o comando. Tentando de novoâ€¦",
+        UsbAborted = "A comunicaÃ§Ã£o com a tela foi interrompida. Tentando de novoâ€¦",
+        UsbInUse = "A tela estÃ¡ em uso por outro programa (feche o WebBrowserV22Port2020).",
+        UsbInitFailed = "O Windows nÃ£o conseguiu iniciar a comunicaÃ§Ã£o com a tela. Desconecte e reconecte o cabo USB dela.",
+        UsbOther = detail => $"Falha na comunicaÃ§Ã£o USB com a tela: {detail}.",
+        WithErrorCode = (text, code) => $"{text} (erro {code})",
+
+        TrayOpen = app => $"Abrir {app}",
+        TrayStopAndExit = "Parar a tela e sair",
+    };
+}
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Core\Localization\Texts.Spanish.cs ===
+namespace Gwcd.Core.Localization;
+
+public sealed partial class Texts
+{
+    public static readonly Texts Spanish = new()
+    {
+        Language = UiLanguage.Spanish,
+        NativeName = "EspaÃ±ol",
+
+        WindowTitle = "GWCD â€“ pantalla del water cooler",
+        Subtitle = "Animaciones para la pantalla del water cooler",
+        SettingsButton = "âš™  ConfiguraciÃ³n",
+        NowOnScreen = "EN PANTALLA AHORA",
+        NothingPlaying = "Nada en reproducciÃ³n.\nElige un GIF a la derecha.",
+        StopAnimation = "â–   Detener animaciÃ³n",
+        Library = "BIBLIOTECA",
+        LibraryHint = "Haz clic para mostrar en pantalla  â€¢  Arrastra GIFs aquÃ­  â€¢  Ã— quita",
+        AddGif = "Agregar GIF",
+        AddGifButton = "+  Agregar GIF",
+        MenuShowOnScreen = "Mostrar en pantalla",
+        MenuRemove = "Quitar de la biblioteca",
+        PickFilesTitle = "Elige GIFs o imÃ¡genes para la pantalla",
+        PickFilesFilter = "Animaciones e imÃ¡genes|*.gif;*.png;*.jpg;*.jpeg;*.bmp|Todos los archivos|*.*",
+        NoSupportedFiles = "NingÃºn archivo compatible. Usa GIF, PNG, JPG o BMP.",
+        Converting = file => $"Convirtiendo {file}â€¦",
+        SomeFilesFailed = "Algunos archivos no se pudieron agregar:",
+        ConfirmRemove = name => $"Â¿Quitar \"{name}\" de la biblioteca?",
+        Removing = name => $"Quitando {name}â€¦",
+        ApplyingSettings = (i, n, name) => $"Aplicando configuraciÃ³n ({i}/{n}) {name}â€¦",
+
+        ImportTooManyFrames = (count, max) => $"La animaciÃ³n tiene {count} cuadros; el lÃ­mite es {max}.",
+        ImportUnsupported = formats => $"Formato no compatible. Usa: {formats}.",
+        ImportCorrupt = "El archivo no es una imagen vÃ¡lida o estÃ¡ daÃ±ado.",
+        ImportNotFound = "Archivo no encontrado.",
+        ImportTooLarge = (w, h) => $"Imagen demasiado grande ({w}x{h}).",
+        ImportFrameTooBig = "Un cuadro sigue siendo demasiado grande incluso con la compresiÃ³n mÃ¡xima.",
+
+        SettingsTitle = "ConfiguraciÃ³n",
+        SectionImage = "IMAGEN EN PANTALLA",
+        SectionApp = "APLICACIÃ“N",
+        Rotation = "RotaciÃ³n",
+        RotationNormal = "0Â° (normal)",
+        RotationUpsideDown = "180Â° (al revÃ©s)",
+        Fit = "Encuadre",
+        FitFill = "Llenar la pantalla (recorta los bordes)",
+        FitWhole = "Mostrar completa (bordes negros)",
+        Quality = "Calidad de imagen",
+        QualityMax = "MÃ¡xima (mÃ¡s nÃ­tida, cuadros mÃ¡s grandes)",
+        QualityHigh = "Alta (predeterminada)",
+        QualityMedium = "Media",
+        QualityLow = "EconÃ³mica (cuadros mÃ¡s pequeÃ±os)",
+        QualityCustom = q => $"Personalizada ({q})",
+        OnClose = "Al cerrar la ventana",
+        OnCloseKeepPlaying = "Seguir reproduciendo (queda en la bandeja)",
+        OnCloseStopAndExit = "Detener la pantalla y salir",
+        Autostart = "Reproducir automÃ¡ticamente al encender el PC",
+        LanguageLabel = "Idioma",
+        LanguageSystem = "AutomÃ¡tico (idioma de Windows)",
+        Back = "â†  Volver",
+        Save = "Guardar",
+
+        HelpRotation =
+            "Gira la imagen antes de enviarla a la pantalla. Ãšsalo cuando el water cooler estÃ¡ montado " +
+            "de lado o al revÃ©s y la animaciÃ³n se ve torcida.\n\n" +
+            "0Â° es la posiciÃ³n de fÃ¡brica. Cambiarlo vuelve a convertir todos los GIFs de la biblioteca.",
+        HelpFit =
+            "Llenar la pantalla: la animaciÃ³n ocupa toda la pantalla y lo que sobresale de los bordes " +
+            "se recorta. Como la pantalla es redonda, es lo que mejor queda en la mayorÃ­a de los GIFs.\n\n" +
+            "Mostrar completa: la animaciÃ³n se ve entera, con franjas negras donde sobra espacio. " +
+            "Ãšsalo cuando haya texto o detalles cerca de los bordes.\n\n" +
+            "Cambiarlo vuelve a convertir todos los GIFs de la biblioteca.",
+        HelpQuality =
+            "CompresiÃ³n de cada cuadro enviado a la pantalla. MÃ¡s alta se ve mÃ¡s nÃ­tida (menos " +
+            "borrones en degradados y textos), pero cada cuadro ocupa mÃ¡s y tarda mÃ¡s en llegar a la " +
+            "pantalla.\n\n" +
+            "Alta (predeterminada) es un buen equilibrio. Cambiarla vuelve a convertir todos los GIFs " +
+            "de la biblioteca.",
+        HelpOnClose =
+            "Seguir reproduciendo: la X cierra solo esta ventana. La animaciÃ³n sigue en la pantalla y " +
+            "GWCD queda en el icono de la bandeja, junto al reloj, usando poca memoria. Haz clic en el " +
+            "icono para volver.\n\n" +
+            "Detener la pantalla y salir: la X cierra todo y la pantalla deja de actualizarse.",
+        HelpAutostart =
+            "Cuando inicias sesiÃ³n en Windows, GWCD arranca en segundo plano y reproduce la Ãºltima " +
+            "animaciÃ³n elegida, sin abrir esta ventana.",
+        HelpLanguage =
+            "Idioma de la ventana, del icono de la bandeja y de los mensajes.\n\n" +
+            "AutomÃ¡tico sigue el idioma de Windows; si no es portuguÃ©s ni espaÃ±ol, GWCD aparece en " +
+            "inglÃ©s.",
+
+        Starting = "Iniciandoâ€¦",
+        PlayerStopped = "Reproductor detenido",
+        PlayerExited = "Reproductor cerrado",
+        PlayerMissing = "No se encontrÃ³ GWCDPlayer.exe",
+        UnknownState = "Estado desconocido",
+        Playing = size => $"Reproduciendo en la pantalla {size}",
+        NothingSelected = "Ninguna animaciÃ³n seleccionada",
+        AnimationDamaged = "El archivo de la animaciÃ³n estÃ¡ daÃ±ado. Quita el GIF y agrÃ©galo de nuevo.",
+        AnimationOpenFailed = "No se pudo abrir la animaciÃ³n. Elige el GIF de nuevo en la biblioteca.",
+        ScreenNotFound = "Pantalla no encontrada. Comprueba que su cable USB estÃ© conectado.",
+        ScreenUnexpectedReply = "La pantalla respondiÃ³ de forma inesperada. Reconectandoâ€¦",
+        ScreenConnectionLost = "Se perdiÃ³ la conexiÃ³n con la pantalla. Reconectandoâ€¦",
+
+        UsbTimeout = "La pantalla dejÃ³ de responder. Desconecta y vuelve a conectar su cable USB para reiniciarla.",
+        UsbDisconnected = "La pantalla se desconectÃ³. Esperando a que vuelvaâ€¦",
+        UsbRejected = "La pantalla rechazÃ³ el comando. Intentando de nuevoâ€¦",
+        UsbAborted = "Se interrumpiÃ³ la comunicaciÃ³n con la pantalla. Intentando de nuevoâ€¦",
+        UsbInUse = "La pantalla estÃ¡ en uso por otro programa (cierra WebBrowserV22Port2020).",
+        UsbInitFailed = "Windows no pudo iniciar la comunicaciÃ³n con la pantalla. Desconecta y vuelve a conectar su cable USB.",
+        UsbOther = detail => $"FallÃ³ la comunicaciÃ³n USB con la pantalla: {detail}.",
+        WithErrorCode = (text, code) => $"{text} (error {code})",
+
+        TrayOpen = app => $"Abrir {app}",
+        TrayStopAndExit = "Detener la pantalla y salir",
+    };
+}
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Core\Player\LaunchThrottle.cs ===
+namespace Gwcd.Core.Player;
+
+/// <summary>
+/// Evita abrir a janela duas vezes quando o Ã­cone Ã© clicado de novo antes de ela aparecer.
+/// </summary>
+public sealed class LaunchThrottle(long intervalMs)
+{
+    private long? _lastMs;
+
+    /// <summary>True se pode abrir agora (e marca a abertura); false se abriu hÃ¡ pouco.</summary>
+    public bool TryAcquire(long nowMs)
+    {
+        // Sem "Ãºltima vez" nÃ£o hÃ¡ o que comparar: subtrair de um valor sentinela como long.MinValue
+        // estoura e bloqueava a primeira abertura para sempre.
+        if (_lastMs is { } last && nowMs - last < intervalMs)
+            return false;
+        _lastMs = nowMs;
+        return true;
+    }
+
+    /// <summary>Desfaz a marca quando a abertura falhou, para o prÃ³ximo clique tentar de novo.</summary>
+    public void Reset() => _lastMs = null;
+}
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Core\Player\PlayerEngine.cs ===
+using Gwcd.Core.Animation;
+using Gwcd.Core.Localization;
+using Gwcd.Core.Protocol;
+using Gwcd.Core.Usb;
+
+namespace Gwcd.Core.Player;
+
+public enum Wake
+{
+    Timeout,
+    Reload,
+    Stop,
+}
+
+/// <summary>Tudo o que o laÃ§o do player precisa do mundo externo (substituÃ­vel em teste).</summary>
+public interface IPlayerHost
+{
+    long NowMs { get; }
+
+    /// <summary>Textos no idioma atual (pode mudar quando a janela pede para recarregar).</summary>
+    Texts Texts { get; }
+
+    /// <summary>Espera atÃ© <paramref name="ms"/> ms ou atÃ© a janela pedir para recarregar/parar.</summary>
+    Wake Wait(int ms);
+
+    /// <summary>Pausa curta e nÃ£o interrompÃ­vel (usada na conexÃ£o com a tela).</summary>
+    void Sleep(int ms);
+
+    /// <summary>Abre a tela; null se nÃ£o estiver conectada. Pode lanÃ§ar IOException.</summary>
+    IUsbPipe? OpenDevice();
+
+    /// <summary>Abre a animaÃ§Ã£o escolhida; null se nenhuma. Pode lanÃ§ar IOException/InvalidDataException.</summary>
+    LcdAnimationReader? OpenCurrentAnimation();
+
+    ReadOnlySpan<byte> TransformFrame(ReadOnlySpan<byte> jpeg) => jpeg;
+
+    void ReportStatus(PlayerStatus status);
+}
+
+public enum PlayerState
+{
+    Idle,
+    NoDevice,
+    Playing,
+    Error,
+}
+
+public readonly record struct PlayerStatus(PlayerState State, string Message)
+{
+    public string Serialize() => $"{State}\n{Message}";
+
+    public static PlayerStatus Parse(string text, Texts t)
+    {
+        var parts = text.Split('\n', 2);
+        return Enum.TryParse<PlayerState>(parts[0].Trim(), out var s)
+            ? new PlayerStatus(s, parts.Length > 1 ? parts[1].Trim() : "")
+            : new PlayerStatus(PlayerState.Error, t.UnknownState);
+    }
+}
+
+/// <summary>
+/// LaÃ§o do player: manda o quadro atual, espera a duraÃ§Ã£o dele e repete. Reconecta sozinho
+/// quando a tela some (cabo, suspensÃ£o do PC, outro programa) e troca de animaÃ§Ã£o quando a janela
+/// avisa.
+/// </summary>
+public sealed class PlayerEngine(IPlayerHost host) : IDisposable
+{
+    public const int RetryDelayMs = 3000;
+
+    /// <summary>
+    /// A tela exibe sempre o quadro anterior ao Ãºltimo recebido, entÃ£o uma imagem parada precisa
+    /// ser reenviada; uma vez por segundo tambÃ©m serve de "keep-alive".
+    /// </summary>
+    public const int StaticResendMs = 1000;
+
+    /// <summary>Atraso tolerado antes de desistir de "alcanÃ§ar" o cronograma (ex.: volta da suspensÃ£o).</summary>
+    public const int MaxLagMs = 1000;
+
+    private const int IdleWaitMs = 60_000;
+
+    private LcdDevice? _device;
+    private LcdAnimationReader? _animation;
+    private bool _animationLoaded;
+    private int _frame;
+    private long _nextDue;
+    private PlayerStatus? _lastStatus;
+
+    public void Run()
+    {
+        while (Step()) { }
+    }
+
+    /// <summary>Uma iteraÃ§Ã£o do laÃ§o. Retorna false quando foi pedido para parar.</summary>
+    public bool Step()
+    {
+        if (!_animationLoaded)
+            LoadAnimation();
+
+        if (_animation is null)
+            return Continue(host.Wait(IdleWaitMs));
+
+        if (_device is null && !TryConnect())
+            return Continue(host.Wait(RetryDelayMs));
+
+        var frames = _animation.Index.Frames;
+        try
+        {
+            _device!.SendFrame(host.TransformFrame(_animation.ReadFrame(_frame)));
+        }
+        catch (Exception e) when (e is InvalidDataException or ArgumentException)
+        {
+            // Arquivo corrompido: parar de tocar em vez de mandar lixo para a tela.
+            CloseAnimation();
+            Report(PlayerState.Error, host.Texts.AnimationDamaged);
+            return Continue(host.Wait(IdleWaitMs));
+        }
+        catch (IOException e)
+        {
+            DropDevice();
+            Report(PlayerState.NoDevice, DescribeDeviceError(e, host.Texts));
+            return Continue(host.Wait(RetryDelayMs));
+        }
+
+        Report(PlayerState.Playing, host.Texts.Playing(_device.Size.ToString()));
+
+        var delay = frames.Length == 1 ? StaticResendMs : Math.Max(frames[_frame].DelayMs, 100);
+        _frame = (_frame + 1) % frames.Length;
+
+        // Cronograma absoluto: o tempo gasto no USB nÃ£o acumula atraso na animaÃ§Ã£o.
+        _nextDue += delay;
+        var now = host.NowMs;
+        if (now - _nextDue > MaxLagMs)
+            _nextDue = now;
+        return Continue(host.Wait((int)Math.Max(0, _nextDue - now)));
+    }
+
+    private bool Continue(Wake wake)
+    {
+        switch (wake)
+        {
+            case Wake.Stop:
+                return false;
+            case Wake.Reload:
+                _animationLoaded = false;
+                break;
+        }
+        return true;
+    }
+
+    private void LoadAnimation()
+    {
+        CloseAnimation();
+        _animationLoaded = true;
+        _frame = 0;
+        _nextDue = host.NowMs;
+        try
+        {
+            _animation = host.OpenCurrentAnimation();
+            if (_animation is null)
+                Report(PlayerState.Idle, host.Texts.NothingSelected);
+        }
+        catch (InvalidDataException)
+        {
+            Report(PlayerState.Error, host.Texts.AnimationDamaged);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Report(PlayerState.Error, host.Texts.AnimationOpenFailed);
+        }
+    }
+
+    private bool TryConnect()
+    {
+        IUsbPipe? pipe;
+        try
+        {
+            pipe = host.OpenDevice();
+        }
+        catch (IOException e)
+        {
+            Report(PlayerState.NoDevice, DescribeDeviceError(e, host.Texts));
+            return false;
+        }
+        if (pipe is null)
+        {
+            Report(PlayerState.NoDevice, host.Texts.ScreenNotFound);
+            return false;
+        }
+
+        try
+        {
+            _device = LcdDevice.Connect(pipe, host.Sleep);
+        }
+        catch (IOException e)
+        {
+            Report(PlayerState.NoDevice, DescribeDeviceError(e, host.Texts));
+            return false;
+        }
+        _frame = 0;
+        _nextDue = host.NowMs;
+        return true;
+    }
+
+    /// <summary>
+    /// Texto para o usuÃ¡rio: o que aconteceu e o que fazer, no idioma escolhido. Detalhes de
+    /// protocolo nÃ£o ajudam quem lÃª.
+    /// </summary>
+    public static string DescribeDeviceError(IOException e, Texts t) => e switch
+    {
+        UsbTransferException usb => usb.Describe(t),
+        LcdProtocolException => t.ScreenUnexpectedReply,
+        _ => t.ScreenConnectionLost,
+    };
+
+    private void DropDevice()
+    {
+        _device?.Dispose();
+        _device = null;
+    }
+
+    private void CloseAnimation()
+    {
+        _animation?.Dispose();
+        _animation = null;
+    }
+
+    private void Report(PlayerState state, string message)
+    {
+        var status = new PlayerStatus(state, message);
+        if (status == _lastStatus)
+            return;
+        _lastStatus = status;
+        host.ReportStatus(status);
+    }
+
+    public void Dispose()
+    {
+        DropDevice();
+        CloseAnimation();
+    }
+}
+
+
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Core\Player\TrayText.cs ===
+namespace Gwcd.Core.Player;
+
+/// <summary>Textos do Ã­cone do player na Ãrea de NotificaÃ§Ã£o.</summary>
+public static class TrayText
+{
+    /// <summary>O Windows corta a dica do Ã­cone em 127 caracteres (szTip tem 128, com o nulo).</summary>
+    public const int MaxTooltipLength = 127;
+
+    public const string AppName = "GWCD";
+
+    /// <summary>Dica mostrada ao passar o mouse: nome do app e o estado atual do player.</summary>
+    public static string Tooltip(PlayerStatus? status)
+    {
+        var message = status?.Message.ReplaceLineEndings(" ").Trim();
+        var text = string.IsNullOrEmpty(message) ? AppName : $"{AppName}: {message}";
+        return text.Length <= MaxTooltipLength ? text : string.Concat(text.AsSpan(0, MaxTooltipLength - 1), "â€¦");
+    }
+}
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Core\Protocol\LcdDevice.cs ===
+using Gwcd.Core.Usb;
+
+namespace Gwcd.Core.Protocol;
+
+/// <summary>
+/// Uma sessÃ£o aberta com a tela. NÃ£o Ã© thread-safe: um Ãºnico laÃ§o de envio deve ser dono dela.
+/// Qualquer exceÃ§Ã£o deixa a sessÃ£o inutilizÃ¡vel; o chamador descarta e reconecta.
+/// </summary>
+public sealed class LcdDevice : IDisposable
+{
+    private readonly IUsbPipe _pipe;
+    private readonly Action<int> _sleep;
+    private readonly byte[] _frameCdb;
+    private readonly byte[] _cswBuffer = new byte[64];
+    private uint _tag;
+
+    public ScreenSize Size { get; }
+
+    private LcdDevice(IUsbPipe pipe, Action<int> sleep, ScreenSize size, uint lastTag)
+    {
+        _pipe = pipe;
+        _sleep = sleep;
+        Size = size;
+        _tag = lastTag;
+        _frameCdb = LcdProtocol.BuildFrameCdb(size.Width, size.Height);
+    }
+
+    /// <summary>
+    /// Consulta o tamanho da tela e espera o firmware se acomodar. Em caso de falha o pipe Ã©
+    /// descartado.
+    /// </summary>
+    public static LcdDevice Connect(IUsbPipe pipe, Action<int>? sleep = null)
+    {
+        sleep ??= Thread.Sleep;
+        try
+        {
+            const uint tag = 1;
+            pipe.Write(LcdProtocol.BuildCbw(tag, LcdProtocol.ScreenInfoLength, dataIn: true, LcdProtocol.QueryScreenCdb));
+            var info = new byte[64];
+            var n = pipe.Read(info);
+            var size = LcdProtocol.ParseScreenInfo(info.AsSpan(0, n));
+            var csw = new byte[64];
+            n = pipe.Read(csw);
+            LcdProtocol.ParseCsw(csw.AsSpan(0, n), tag);
+
+            sleep(LcdProtocol.SettleAfterQueryMs);
+            return new LcdDevice(pipe, sleep, size, tag);
+        }
+        catch
+        {
+            pipe.Dispose();
+            throw;
+        }
+    }
+
+    public void SendFrame(ReadOnlySpan<byte> jpeg)
+    {
+        // Validar antes de tocar no USB: um CBW anunciando um tamanho e dados diferentes chegando
+        // Ã© exatamente o que trava o firmware.
+        if (jpeg.Length < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8)
+            throw new ArgumentException("O quadro nÃ£o Ã© um JPEG.", nameof(jpeg));
+        if (jpeg.Length > LcdProtocol.MaxFrameBytes)
+            throw new ArgumentException($"Quadro com {jpeg.Length} bytes passa do limite da tela.", nameof(jpeg));
+
+        var tag = unchecked(++_tag);
+        _pipe.Write(LcdProtocol.BuildCbw(tag, (uint)jpeg.Length, dataIn: false, _frameCdb));
+        _pipe.Write(jpeg);
+        var n = _pipe.Read(_cswBuffer);
+        var status = LcdProtocol.ParseCsw(_cswBuffer.AsSpan(0, n), tag);
+        if (status != 0)
+            throw new LcdProtocolException($"A tela recusou o quadro (status {status}).");
+    }
+
+    public void Dispose() => _pipe.Dispose();
+}
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Core\Protocol\LcdProtocol.cs ===
+using System.Buffers.Binary;
+
+namespace Gwcd.Core.Protocol;
+
+/// <summary>
+/// Protocolo da tela 2A55:9990 ("QTKeJi SmatCool", 480x480), obtido por engenharia reversa do
+/// WebBrowserV22Port2020.exe e confirmado capturando o trÃ¡fego dele.
+///
+/// O formato imita o USB Mass Storage Bulk-Only: um CBW de 31 bytes, a fase de dados e um CSW de
+/// 13 bytes. Comandos sÃ£o CDBs proprietÃ¡rios comeÃ§ando em 0xCD.
+///
+/// Os comandos de gravaÃ§Ã£o na flash (FB D8 / FB D9 / FB DA) existem no firmware mas NÃƒO sÃ£o
+/// usados aqui de propÃ³sito: um erro neles pode apagar o firmware da tela.
+/// </summary>
+public static class LcdProtocol
+{
+    public const ushort VendorId = 0x2A55;
+    public const ushort ProductId = 0x9990;
+
+    public const int CbwLength = 31;
+    public const int CswLength = 13;
+    public const int ScreenInfoLength = 5;
+
+    /// <summary>O programa original aloca 2 MB para o JPEG; acima disso ele recusa o quadro.</summary>
+    public const int MaxFrameBytes = 2 * 1024 * 1024;
+
+    /// <summary>
+    /// Depois da consulta de tamanho o firmware precisa de um tempo antes do primeiro quadro.
+    /// O original espera 1 s. Mandar o quadro antes disso dessincroniza o firmware, que passa a
+    /// tratar o JPEG como comandos e trava atÃ© ser desligado da energia.
+    /// </summary>
+    public const int SettleAfterQueryMs = 1000;
+
+    private const uint CbwSignature = 0x43425355; // "USBC"
+    private const uint CswSignature = 0x53425355; // "USBS"
+    private const byte DirectionIn = 0x80;
+
+    public static ReadOnlySpan<byte> QueryScreenCdb => [0xCD, 0, 0, 0, 0, 0x03];
+
+    public static byte[] BuildCbw(uint tag, uint dataLength, bool dataIn, ReadOnlySpan<byte> cdb)
+    {
+        if (cdb.Length is 0 or > 16)
+            throw new ArgumentException("O CDB tem de ter entre 1 e 16 bytes.", nameof(cdb));
+
+        var cbw = new byte[CbwLength];
+        BinaryPrimitives.WriteUInt32LittleEndian(cbw.AsSpan(0), CbwSignature);
+        BinaryPrimitives.WriteUInt32LittleEndian(cbw.AsSpan(4), tag);
+        BinaryPrimitives.WriteUInt32LittleEndian(cbw.AsSpan(8), dataLength);
+        cbw[12] = dataIn ? DirectionIn : (byte)0;
+        cbw[13] = 0;  // LUN
+        cbw[14] = 16; // tamanho do CDB: o original manda sempre 16
+        cdb.CopyTo(cbw.AsSpan(15));
+        return cbw;
+    }
+
+    /// <summary>CDB de "desenhar JPEG na janela (0,0)-(w-1,h-1)".</summary>
+    public static byte[] BuildFrameCdb(int width, int height)
+    {
+        if (width is < 1 or > 0x10000 || height is < 1 or > 0x10000)
+            throw new ArgumentOutOfRangeException(nameof(width), "DimensÃµes de tela invÃ¡lidas.");
+
+        var cdb = new byte[16];
+        cdb[0] = 0xCD;
+        cdb[5] = 0x06;
+        cdb[6] = 0x30;
+        // bytes 7..10: x0 e y0 = 0
+        BinaryPrimitives.WriteUInt16LittleEndian(cdb.AsSpan(11), (ushort)(width - 1));
+        BinaryPrimitives.WriteUInt16LittleEndian(cdb.AsSpan(13), (ushort)(height - 1));
+        return cdb;
+    }
+
+    /// <summary>
+    /// Valida o CSW. Assinatura ou tag errados significam que o fluxo dessincronizou: a Ãºnica
+    /// saÃ­da segura Ã© fechar e reconectar, nunca continuar mandando dados.
+    /// </summary>
+    public static byte ParseCsw(ReadOnlySpan<byte> csw, uint expectedTag)
+    {
+        if (csw.Length != CswLength)
+            throw new LcdProtocolException($"Resposta de status com {csw.Length} bytes (esperado {CswLength}).");
+        if (BinaryPrimitives.ReadUInt32LittleEndian(csw) != CswSignature)
+            throw new LcdProtocolException("Resposta de status sem a assinatura USBS: fluxo dessincronizado.");
+        var tag = BinaryPrimitives.ReadUInt32LittleEndian(csw[4..]);
+        if (tag != expectedTag)
+            throw new LcdProtocolException($"Resposta de status do comando {tag}, esperado {expectedTag}.");
+        return csw[12];
+    }
+
+    public static ScreenSize ParseScreenInfo(ReadOnlySpan<byte> info)
+    {
+        if (info.Length != ScreenInfoLength)
+            throw new LcdProtocolException($"InformaÃ§Ã£o de tela com {info.Length} bytes (esperado {ScreenInfoLength}).");
+        int w = BinaryPrimitives.ReadUInt16LittleEndian(info);
+        int h = BinaryPrimitives.ReadUInt16LittleEndian(info[2..]);
+        if (w is 0 or > 4096 || h is 0 or > 4096)
+            throw new LcdProtocolException($"Tamanho de tela implausÃ­vel: {w}x{h}.");
+        return new ScreenSize(w, h);
+    }
+}
+
+public readonly record struct ScreenSize(int Width, int Height)
+{
+    public override string ToString() => $"{Width}x{Height}";
+}
+
+public sealed class LcdProtocolException(string message) : IOException(message);
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Core\Settings\AppSettings.cs ===
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Gwcd.Core.Localization;
+
+namespace Gwcd.Core.Settings;
+
+/// <summary>
+/// Pastas do aplicativo. Tudo fica em %LOCALAPPDATA%\CoolerLCD:
+///   settings.json        configuraÃ§Ãµes (o que tocar, rotaÃ§Ã£o, enquadramento, qualidade...)
+///   status.txt           estado do player, escrito por ele e lido pela janela
+///   library\{id}\        um item: source.* (original), anim.lcdanim, thumb.png, name.txt
+/// </summary>
+public sealed class AppPaths(string root)
+{
+    // A pasta guarda o nome antigo do projeto de propÃ³sito: trocar exigiria migrar a biblioteca de
+    // quem jÃ¡ usa o app, com o player possivelmente segurando arquivos dela.
+    public static AppPaths Default { get; } = new(Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CoolerLCD"));
+
+    public string Root { get; } = root;
+    public string SettingsFile => Path.Combine(Root, "settings.json");
+    public string StatusFile => Path.Combine(Root, "status.txt");
+    public string LibraryDir => Path.Combine(Root, "library");
+
+    /// <summary>Pasta de um item. O id vem de arquivo editÃ¡vel, entÃ£o Ã© validado contra path traversal.</summary>
+    public string ItemDir(string id)
+    {
+        if (!LibraryId.IsValid(id))
+            throw new ArgumentException("Id de biblioteca invÃ¡lido.", nameof(id));
+        return Path.Combine(LibraryDir, id);
+    }
+
+    public string AnimationFile(string id) => Path.Combine(ItemDir(id), "anim.lcdanim");
+}
+
+public static class LibraryId
+{
+    public static string New() => Guid.NewGuid().ToString("N");
+
+    /// <summary>SÃ³ aceita o formato que nÃ³s geramos: 32 dÃ­gitos hexadecimais minÃºsculos.</summary>
+    public static bool IsValid(string? id) =>
+        id is { Length: 32 } && id.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
+}
+
+public enum FitMode
+{
+    /// <summary>Preenche a tela inteira, cortando o que sobrar (bom para tela redonda).</summary>
+    Fill,
+    /// <summary>Mostra a imagem inteira, com bordas pretas.</summary>
+    Fit,
+}
+
+/// <summary>O que acontece quando o usuÃ¡rio fecha a janela no X.</summary>
+public enum CloseAction
+{
+    /// <summary>A tela continua tocando; o app fica no Ã­cone da bandeja.</summary>
+    KeepPlaying,
+    /// <summary>Para a tela e encerra tudo, inclusive o Ã­cone da bandeja.</summary>
+    StopAndExit,
+}
+
+public sealed record AppSettings
+{
+    public const int DefaultJpegQuality = 85;
+    public const int MinJpegQuality = 50;
+    public const int MaxJpegQuality = 95;
+
+    /// <summary>Item da biblioteca que estÃ¡ tocando, ou null para nenhum.</summary>
+    public string? Current { get; init; }
+
+    /// <summary>RotaÃ§Ã£o em graus, no sentido horÃ¡rio: 0, 90, 180 ou 270.</summary>
+    public int Rotation { get; init; }
+
+    public FitMode Fit { get; init; } = FitMode.Fill;
+
+    /// <summary>
+    /// Qualidade JPEG dos quadros mandados para a tela. Mais alta fica mais nÃ­tida, mas cada
+    /// quadro Ã© maior (mais tempo de USB por quadro).
+    /// </summary>
+    public int JpegQuality { get; init; } = DefaultJpegQuality;
+
+    public CloseAction OnClose { get; init; } = CloseAction.KeepPlaying;
+
+    /// <summary>Idioma da janela e do player; o padrÃ£o segue o Windows.</summary>
+    public UiLanguage Language { get; init; } = UiLanguage.System;
+
+    public static readonly AppSettings Empty = new();
+
+    public AppSettings Normalized() => this with
+    {
+        Current = LibraryId.IsValid(Current) ? Current : null,
+        Rotation = Rotation is 90 or 180 or 270 ? Rotation : 0,
+        Fit = Enum.IsDefined(Fit) ? Fit : FitMode.Fill,
+        JpegQuality = JpegQuality is >= MinJpegQuality and <= MaxJpegQuality ? JpegQuality : DefaultJpegQuality,
+        OnClose = Enum.IsDefined(OnClose) ? OnClose : CloseAction.KeepPlaying,
+        Language = Enum.IsDefined(Language) ? Language : UiLanguage.System,
+    };
+
+    /// <summary>
+    /// True quando a mudanÃ§a afeta os quadros jÃ¡ convertidos (eles ficam com rotaÃ§Ã£o,
+    /// enquadramento e qualidade "gravados") e a biblioteca precisa ser reconvertida.
+    /// </summary>
+    public bool ChangesConversion(AppSettings other) =>
+        Rotation != other.Rotation || Fit != other.Fit || JpegQuality != other.JpegQuality;
+
+    /// <summary>LÃª as configuraÃ§Ãµes. Arquivo ausente ou corrompido vira o padrÃ£o, nunca exceÃ§Ã£o.</summary>
+    public static AppSettings Load(string path)
+    {
+        try
+        {
+            if (!File.Exists(path))
+                return Empty;
+            var json = File.ReadAllBytes(path);
+            return (JsonSerializer.Deserialize(json, SettingsJsonContext.Default.AppSettings) ?? Empty).Normalized();
+        }
+        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException)
+        {
+            return Empty;
+        }
+    }
+
+    /// <summary>Grava de forma atÃ´mica, para o player nunca ler um arquivo pela metade.</summary>
+    public void Save(string path)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var tmp = path + ".tmp";
+        File.WriteAllBytes(tmp, JsonSerializer.SerializeToUtf8Bytes(Normalized(), SettingsJsonContext.Default.AppSettings));
+        File.Move(tmp, path, overwrite: true);
+    }
+}
+
+[JsonSourceGenerationOptions(WriteIndented = true, PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
+    UseStringEnumConverter = true)]
+[JsonSerializable(typeof(AppSettings))]
+internal sealed partial class SettingsJsonContext : JsonSerializerContext;
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Core\Usb\IUsbPipe.cs ===
+namespace Gwcd.Core.Usb;
+
+/// <summary>
+/// Canal bulk com a tela: um endpoint de saÃ­da e um de entrada.
+/// Qualquer falha de transporte (timeout, dispositivo removido) vira <see cref="IOException"/>.
+/// </summary>
+public interface IUsbPipe : IDisposable
+{
+    void Write(ReadOnlySpan<byte> data);
+
+    /// <summary>LÃª um pacote. Retorna quantos bytes chegaram (pode ser menos que o buffer).</summary>
+    int Read(Span<byte> buffer);
+}
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Core\Usb\StallRecovery.cs ===
+namespace Gwcd.Core.Usb;
+
+/// <summary>
+/// RecuperaÃ§Ã£o de endpoint travado (STALL), igual Ã  do programa original: ele limpa o endpoint
+/// (libusb_clear_halt) e repete a mesma transferÃªncia, atÃ© 5 vezes.
+/// </summary>
+/// <remarks>
+/// SÃ³ STALL Ã© repetido. Tempo esgotado nÃ£o: Ã© o sintoma de firmware dessincronizado, que nenhum
+/// comando USB recupera, e insistir sÃ³ atrasaria a reconexÃ£o.
+/// </remarks>
+internal static class StallRecovery
+{
+    public const int MaxAttempts = 5;
+
+    /// <summary>O WinUSB devolve ERROR_GEN_FAILURE quando o dispositivo responde STALL.</summary>
+    public const int ErrorGenFailure = UsbTransferException.ErrorGenFailure;
+
+    /// <summary>Uma tentativa; em falha, <paramref name="error"/> Ã© o cÃ³digo Win32 da chamada.</summary>
+    public delegate bool Attempt(out uint transferred, out int error);
+
+    /// <exception cref="UsbTransferException">A transferÃªncia falhou por outro motivo ou travou em todas as tentativas.</exception>
+    public static uint Run(Attempt attempt, Action clearHalt)
+    {
+        for (var i = 1; ; i++)
+        {
+            if (attempt(out var transferred, out var error))
+                return transferred;
+            if (error != ErrorGenFailure)
+                throw new UsbTransferException(error);
+
+            // Limpa tambÃ©m depois da Ãºltima tentativa, para o endpoint nÃ£o ficar travado na prÃ³xima conexÃ£o.
+            clearHalt();
+            if (i >= MaxAttempts)
+                throw new UsbTransferException(error);
+        }
+    }
+}
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Core\Usb\UsbTransferException.cs ===
+using System.ComponentModel;
+using Gwcd.Core.Localization;
+
+namespace Gwcd.Core.Usb;
+
+/// <summary>
+/// Falha do WinUSB. Guarda sÃ³ o cÃ³digo: o texto para o usuÃ¡rio sai de <see cref="Describe"/>, no
+/// idioma escolhido. O texto do Windows para o mesmo cÃ³digo costuma nÃ£o fazer sentido aqui: o
+/// tempo esgotado do USB, por exemplo, aparece como "O tempo limite do semÃ¡foro expirou".
+/// </summary>
+/// <param name="initializing">A falha foi ao iniciar o WinUSB, nÃ£o numa transferÃªncia.</param>
+public sealed class UsbTransferException(int win32Error, bool initializing = false)
+    : IOException($"USB error {win32Error}{(initializing ? " (WinUsb_Initialize)" : "")}")
+{
+    public const int ErrorFileNotFound = 2;
+    public const int ErrorAccessDenied = 5;
+    public const int ErrorInvalidHandle = 6;
+    public const int ErrorBadCommand = 22;
+    public const int ErrorGenFailure = 31;
+    public const int ErrorSemTimeout = 121;
+    public const int ErrorNoSuchDevice = 433;
+    public const int ErrorOperationAborted = 995;
+    public const int ErrorDeviceNotConnected = 1167;
+
+    /// <summary>CÃ³digo Win32 original, para quem precisar investigar.</summary>
+    public int Win32Error { get; } = win32Error;
+
+    public bool Initializing { get; } = initializing;
+
+    /// <summary>O que aconteceu e o que fazer, com o cÃ³digo no fim.</summary>
+    public string Describe(Texts t)
+    {
+        var text = Initializing ? t.UsbInitFailed : Describe(t, Win32Error);
+        return t.WithErrorCode(text, Win32Error);
+    }
+
+    public static string Describe(Texts t, int win32Error) => win32Error switch
+    {
+        // O firmware dessincroniza e para de aceitar dados; nenhum comando USB o recupera,
+        // sÃ³ cortar a energia da tela (verificado no aparelho real).
+        ErrorSemTimeout => t.UsbTimeout,
+        ErrorFileNotFound or ErrorInvalidHandle or ErrorBadCommand or ErrorNoSuchDevice or ErrorDeviceNotConnected
+            => t.UsbDisconnected,
+        ErrorGenFailure => t.UsbRejected,
+        ErrorOperationAborted => t.UsbAborted,
+        ErrorAccessDenied => t.UsbInUse,
+        // Ãšltimo recurso: o texto do Windows vem no idioma do sistema, nÃ£o no escolhido.
+        _ => t.UsbOther(new Win32Exception(win32Error).Message.TrimEnd('.', ' ')),
+    };
+}
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Core\Usb\WinUsbPipe.cs ===
+using System.Runtime.InteropServices;
+using Gwcd.Core.Protocol;
+using Microsoft.Win32.SafeHandles;
+
+namespace Gwcd.Core.Usb;
+
+/// <summary>
+/// Fala com a tela pelo driver WinUSB (o Windows o instala sozinho, pelos descritores MS OS da
+/// prÃ³pria tela), sem libusb.
+/// </summary>
+public sealed partial class WinUsbPipe : IUsbPipe
+{
+    private const byte EndpointOut = 0x01;
+    private const byte EndpointIn = 0x81;
+    private const uint WriteTimeoutMs = 2000; // mesmos valores do programa original
+    private const uint ReadTimeoutMs = 1000;
+
+    private readonly SafeFileHandle _file;
+    private IntPtr _winUsb;
+
+    private WinUsbPipe(SafeFileHandle file, IntPtr winUsb)
+    {
+        _file = file;
+        _winUsb = winUsb;
+    }
+
+    /// <summary>Abre a tela. Retorna null se ela nÃ£o estiver conectada.</summary>
+    /// <exception cref="IOException">Tela presente mas nÃ£o foi possÃ­vel abrir (ex.: outro programa usando).</exception>
+    public static WinUsbPipe? TryOpen()
+    {
+        var path = FindDevicePath();
+        if (path is null)
+            return null;
+
+        var file = CreateFileW(path, GenericRead | GenericWrite, FileShareRead | FileShareWrite,
+            IntPtr.Zero, OpenExisting, FileAttributeNormal | FileFlagOverlapped, IntPtr.Zero);
+        if (file.IsInvalid)
+        {
+            var err = Marshal.GetLastPInvokeError();
+            file.Dispose();
+            throw new UsbTransferException(err);
+        }
+
+        if (!WinUsb_Initialize(file, out var winUsb))
+        {
+            var err = Marshal.GetLastPInvokeError();
+            file.Dispose();
+            throw new UsbTransferException(err, initializing: true);
+        }
+
+        var pipe = new WinUsbPipe(file, winUsb);
+        pipe.SetTimeout(EndpointOut, WriteTimeoutMs);
+        pipe.SetTimeout(EndpointIn, ReadTimeoutMs);
+        return pipe;
+    }
+
+    public void Write(ReadOnlySpan<byte> data)
+    {
+        unsafe
+        {
+            fixed (byte* p = data)
+            {
+                var address = (nint)p;
+                var length = (uint)data.Length;
+                var written = StallRecovery.Run(
+                    (out uint n, out int error) =>
+                    {
+                        var ok = WinUsb_WritePipe(_winUsb, EndpointOut, (byte*)address, length, out n, IntPtr.Zero);
+                        error = ok ? 0 : Marshal.GetLastPInvokeError();
+                        return ok;
+                    },
+                    () => WinUsb_ResetPipe(_winUsb, EndpointOut));
+                if (written != length)
+                    throw new IOException($"Short write: {written} of {length} bytes.");
+            }
+        }
+    }
+
+    public int Read(Span<byte> buffer)
+    {
+        unsafe
+        {
+            fixed (byte* p = buffer)
+            {
+                var address = (nint)p;
+                var length = (uint)buffer.Length;
+                return (int)StallRecovery.Run(
+                    (out uint n, out int error) =>
+                    {
+                        var ok = WinUsb_ReadPipe(_winUsb, EndpointIn, (byte*)address, length, out n, IntPtr.Zero);
+                        error = ok ? 0 : Marshal.GetLastPInvokeError();
+                        return ok;
+                    },
+                    () => WinUsb_ResetPipe(_winUsb, EndpointIn));
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_winUsb != IntPtr.Zero)
+        {
+            WinUsb_Free(_winUsb);
+            _winUsb = IntPtr.Zero;
+        }
+        _file.Dispose();
+    }
+
+    private void SetTimeout(byte endpoint, uint ms)
+    {
+        if (!WinUsb_SetPipePolicy(_winUsb, endpoint, PipeTransferTimeout, sizeof(uint), ref ms))
+            throw new UsbTransferException(Marshal.GetLastPInvokeError());
+    }
+
+    /// <summary>Procura a tela entre as interfaces de dispositivo USB presentes.</summary>
+    private static string? FindDevicePath()
+    {
+        var match = $"vid_{LcdProtocol.VendorId:x4}&pid_{LcdProtocol.ProductId:x4}";
+        var usbDeviceClass = GuidDevInterfaceUsbDevice;
+        var set = SetupDiGetClassDevsW(ref usbDeviceClass, IntPtr.Zero, IntPtr.Zero, DigcfPresent | DigcfDeviceInterface);
+        if (set == InvalidHandle)
+            return null;
+        try
+        {
+            var data = new SpDeviceInterfaceData { CbSize = Marshal.SizeOf<SpDeviceInterfaceData>() };
+            for (uint i = 0; SetupDiEnumDeviceInterfaces(set, IntPtr.Zero, ref usbDeviceClass, i, ref data); i++)
+            {
+                SetupDiGetDeviceInterfaceDetailW(set, ref data, IntPtr.Zero, 0, out var needed, IntPtr.Zero);
+                if (needed == 0)
+                    continue;
+                var buffer = Marshal.AllocHGlobal((int)needed);
+                try
+                {
+                    // cbSize da struct SP_DEVICE_INTERFACE_DETAIL_DATA_W: 8 em 64 bits, 6 em 32 bits.
+                    Marshal.WriteInt32(buffer, IntPtr.Size == 8 ? 8 : 6);
+                    if (!SetupDiGetDeviceInterfaceDetailW(set, ref data, buffer, needed, out _, IntPtr.Zero))
+                        continue;
+                    var path = Marshal.PtrToStringUni(buffer + 4);
+                    if (path is not null && path.Contains(match, StringComparison.OrdinalIgnoreCase))
+                        return path;
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buffer);
+                }
+            }
+            return null;
+        }
+        finally
+        {
+            SetupDiDestroyDeviceInfoList(set);
+        }
+    }
+
+    // ---- Win32 ----
+
+    private static readonly Guid GuidDevInterfaceUsbDevice = new("A5DCBF10-6530-11D2-901F-00C04FB951ED");
+    private static readonly IntPtr InvalidHandle = new(-1);
+    private const uint DigcfPresent = 0x02;
+    private const uint DigcfDeviceInterface = 0x10;
+    private const uint GenericRead = 0x80000000;
+    private const uint GenericWrite = 0x40000000;
+    private const uint FileShareRead = 0x1;
+    private const uint FileShareWrite = 0x2;
+    private const uint OpenExisting = 3;
+    private const uint FileAttributeNormal = 0x80;
+    private const uint FileFlagOverlapped = 0x40000000;
+    private const uint PipeTransferTimeout = 0x03;
+    private const int ErrorAccessDenied = 5;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SpDeviceInterfaceData
+    {
+        public int CbSize;
+        public Guid InterfaceClassGuid;
+        public int Flags;
+        public IntPtr Reserved;
+    }
+
+    [LibraryImport("setupapi.dll", SetLastError = true)]
+    private static partial IntPtr SetupDiGetClassDevsW(ref Guid classGuid, IntPtr enumerator, IntPtr hwndParent, uint flags);
+
+    [LibraryImport("setupapi.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetupDiEnumDeviceInterfaces(IntPtr deviceInfoSet, IntPtr deviceInfoData,
+        ref Guid interfaceClassGuid, uint memberIndex, ref SpDeviceInterfaceData deviceInterfaceData);
+
+    [LibraryImport("setupapi.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetupDiGetDeviceInterfaceDetailW(IntPtr deviceInfoSet,
+        ref SpDeviceInterfaceData deviceInterfaceData, IntPtr detailData, uint detailDataSize,
+        out uint requiredSize, IntPtr deviceInfoData);
+
+    [LibraryImport("setupapi.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetupDiDestroyDeviceInfoList(IntPtr deviceInfoSet);
+
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial SafeFileHandle CreateFileW(string fileName, uint access, uint share,
+        IntPtr security, uint creation, uint flags, IntPtr template);
+
+    [LibraryImport("winusb.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool WinUsb_Initialize(SafeFileHandle deviceHandle, out IntPtr interfaceHandle);
+
+    [LibraryImport("winusb.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool WinUsb_Free(IntPtr interfaceHandle);
+
+    [LibraryImport("winusb.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static unsafe partial bool WinUsb_WritePipe(IntPtr interfaceHandle, byte pipeId, byte* buffer,
+        uint length, out uint transferred, IntPtr overlapped);
+
+    [LibraryImport("winusb.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static unsafe partial bool WinUsb_ReadPipe(IntPtr interfaceHandle, byte pipeId, byte* buffer,
+        uint length, out uint transferred, IntPtr overlapped);
+
+    /// <summary>Limpa o STALL do endpoint (CLEAR_FEATURE ENDPOINT_HALT) e zera o toggle de dados.</summary>
+    [LibraryImport("winusb.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool WinUsb_ResetPipe(IntPtr interfaceHandle, byte pipeId);
+
+    [LibraryImport("winusb.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool WinUsb_SetPipePolicy(IntPtr interfaceHandle, byte pipeId, uint policyType,
+        uint valueLength, ref uint value);
+}
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Manager\Gwcd.Manager.csproj ===
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>GWCD</AssemblyName>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ApplicationIcon>..\..\assets\gwcd.ico</ApplicationIcon>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Gwcd.Core\Gwcd.Core.csproj" />
+    <InternalsVisibleTo Include="Gwcd.Tests" />
+  </ItemGroup>
+
+</Project>
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Manager\Program.cs ===
+using Gwcd.Manager.Ui;
+
+namespace Gwcd.Manager;
+
+internal static class Program
+{
+    [STAThread]
+    private static void Main()
+    {
+        ApplicationConfiguration.Initialize();
+        // A janela fecha e volta no mesmo lugar quando o idioma muda.
+        MainForm.WindowPlacement? placement = null;
+        do
+        {
+            using var form = new MainForm(placement);
+            Application.Run(form);
+            placement = form.ReopenAt;
+        }
+        while (placement is not null);
+    }
+}
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Manager\Imaging\FrameImporter.cs ===
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+using Gwcd.Core.Animation;
+using Gwcd.Core.Localization;
+using Gwcd.Core.Settings;
+
+namespace Gwcd.Manager.Imaging;
+
+public sealed record ImportOptions
+{
+    public int Width { get; init; } = 480;
+    public int Height { get; init; } = 480;
+
+    /// <summary>Graus no sentido horÃ¡rio: 0, 90, 180 ou 270.</summary>
+    public int Rotation { get; init; }
+
+    public FitMode Fit { get; init; } = FitMode.Fill;
+
+    public int Quality { get; init; } = AppSettings.DefaultJpegQuality;
+
+    /// <summary>Quadros maiores que isso sÃ£o recomprimidos com qualidade menor.</summary>
+    public int MaxFrameBytes { get; init; } = 512 * 1024;
+
+    public int MaxFrames { get; init; } = 2000;
+
+    /// <summary>Protege contra imagens gigantes (ex.: GIF que declara 30000x30000).</summary>
+    public long MaxSourcePixels { get; init; } = 4096L * 4096;
+
+    public static ImportOptions From(AppSettings s) => new() { Rotation = s.Rotation, Fit = s.Fit, Quality = s.JpegQuality };
+}
+
+/// <summary>
+/// Falha ao converter um arquivo. Guarda o texto como funÃ§Ã£o do idioma: a mensagem para o usuÃ¡rio
+/// sai de <see cref="Describe"/>; <see cref="Exception.Message"/> fica em inglÃªs, para diagnÃ³stico.
+/// </summary>
+public sealed class ImportException(Func<Texts, string> describe, Exception? inner = null)
+    : Exception(describe(Texts.English), inner)
+{
+    public string Describe(Texts t) => describe(t);
+}
+
+/// <summary>
+/// Converte GIF/PNG/JPG/BMP em quadros JPEG no tamanho da tela. Usa o codificador JPEG do GDI+,
+/// o mesmo do programa original: a tela aceitou esse formato no teste com o hardware.
+/// </summary>
+public static class FrameImporter
+{
+    public static readonly string[] SupportedExtensions = [".gif", ".png", ".jpg", ".jpeg", ".bmp"];
+
+    private const int PropertyTagFrameDelay = 0x5100;
+    private const int MinQuality = 30;
+
+    public static IReadOnlyList<AnimationFrame> Import(string path, ImportOptions options,
+        IProgress<double>? progress = null, CancellationToken ct = default)
+    {
+        using var image = Load(path, options);
+        var count = FrameCount(image);
+        if (count > options.MaxFrames)
+            throw new ImportException(t => t.ImportTooManyFrames(count, options.MaxFrames));
+        var delays = ReadDelays(image, count);
+
+        using var canvas = new Bitmap(options.Width, options.Height, PixelFormat.Format24bppRgb);
+        var frames = new List<AnimationFrame>(count);
+        for (var i = 0; i < count; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (count > 1)
+                image.SelectActiveFrame(FrameDimension.Time, i);
+            Render(image, canvas, options.Rotation, options.Fit);
+            frames.Add(new AnimationFrame(EncodeJpeg(canvas, options), delays[i]));
+            progress?.Report((i + 1) / (double)count);
+        }
+        return frames;
+    }
+
+    /// <summary>Primeiro quadro, jÃ¡ enquadrado, para miniatura e prÃ©-visualizaÃ§Ã£o.</summary>
+    public static Bitmap RenderThumbnail(string path, int size, FitMode fit)
+    {
+        using var image = Load(path, new ImportOptions());
+        var thumb = new Bitmap(size, size, PixelFormat.Format24bppRgb);
+        Render(image, thumb, rotation: 0, fit);
+        return thumb;
+    }
+
+    /// <summary>
+    /// DuraÃ§Ã£o de um quadro de GIF em ms. Como os navegadores, trata 0 e 10 ms como 100 ms:
+    /// muitos GIFs gravam 0 contando com isso, e tocÃ¡-los "na velocidade mÃ¡xima" fica errado.
+    /// </summary>
+    public static int NormalizeGifDelay(int centiseconds)
+    {
+        var ms = (long)centiseconds * 10;
+        return ms <= 10 ? 100 : (int)Math.Min(ms, ushort.MaxValue);
+    }
+
+    private static Image Load(string path, ImportOptions options)
+    {
+        if (!SupportedExtensions.Contains(Path.GetExtension(path).ToLowerInvariant()))
+            throw new ImportException(t => t.ImportUnsupported(string.Join(", ", SupportedExtensions)));
+
+        Image image;
+        try
+        {
+            image = Image.FromFile(path);
+        }
+        catch (Exception e) when (e is OutOfMemoryException or ArgumentException or ExternalException)
+        {
+            // O GDI+ lanÃ§a OutOfMemoryException para arquivo de imagem invÃ¡lido.
+            throw new ImportException(t => t.ImportCorrupt, e);
+        }
+        catch (FileNotFoundException e)
+        {
+            throw new ImportException(t => t.ImportNotFound, e);
+        }
+
+        if ((long)image.Width * image.Height > options.MaxSourcePixels)
+        {
+            var (w, h) = (image.Width, image.Height);
+            image.Dispose();
+            throw new ImportException(t => t.ImportTooLarge(w, h));
+        }
+        return image;
+    }
+
+    private static int FrameCount(Image image) =>
+        image.FrameDimensionsList.Contains(FrameDimension.Time.Guid) ? image.GetFrameCount(FrameDimension.Time) : 1;
+
+    private static int[] ReadDelays(Image image, int count)
+    {
+        var delays = new int[count];
+        byte[]? raw = null;
+        if (count > 1 && image.PropertyIdList.Contains(PropertyTagFrameDelay))
+            raw = image.GetPropertyItem(PropertyTagFrameDelay)?.Value;
+        for (var i = 0; i < count; i++)
+        {
+            var cs = raw is not null && raw.Length >= (i + 1) * 4 ? BitConverter.ToInt32(raw, i * 4) : 0;
+            delays[i] = NormalizeGifDelay(cs);
+        }
+        return delays;
+    }
+
+    /// <summary>Desenha o quadro atual da imagem no canvas, enquadrado e girado.</summary>
+    private static void Render(Image image, Bitmap canvas, int rotation, FitMode fit)
+    {
+        int w = canvas.Width, h = canvas.Height;
+        // Tamanho "lÃ³gico" antes de girar: em 90/270 largura e altura trocam.
+        var sideways = rotation is 90 or 270;
+        float lw = sideways ? h : w, lh = sideways ? w : h;
+        var scale = fit == FitMode.Fill
+            ? Math.Max(lw / image.Width, lh / image.Height)
+            : Math.Min(lw / image.Width, lh / image.Height);
+        float dw = image.Width * scale, dh = image.Height * scale;
+
+        using var g = Graphics.FromImage(canvas);
+        g.Clear(Color.Black);
+        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        g.CompositingQuality = CompositingQuality.HighQuality;
+        g.SmoothingMode = SmoothingMode.HighQuality;
+        g.TranslateTransform(w / 2f, h / 2f);
+        g.RotateTransform(rotation);
+
+        using var attributes = new ImageAttributes();
+        attributes.SetWrapMode(WrapMode.TileFlipXY); // evita borda escura no redimensionamento
+        var dest = new[]
+        {
+            new PointF(-dw / 2, -dh / 2),
+            new PointF(dw / 2, -dh / 2),
+            new PointF(-dw / 2, dh / 2),
+        };
+        g.DrawImage(image, dest, new RectangleF(0, 0, image.Width, image.Height), GraphicsUnit.Pixel, attributes);
+    }
+
+    private static readonly ImageCodecInfo JpegCodec =
+        ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
+
+    private static byte[] EncodeJpeg(Bitmap bitmap, ImportOptions options)
+    {
+        for (var quality = options.Quality; ; quality -= 10)
+        {
+            using var parameters = new EncoderParameters(1);
+            parameters.Param[0] = new EncoderParameter(Encoder.Quality, (long)Math.Max(quality, MinQuality));
+            using var ms = new MemoryStream();
+            bitmap.Save(ms, JpegCodec, parameters);
+            if (ms.Length <= options.MaxFrameBytes)
+                return ms.ToArray();
+            if (quality <= MinQuality)
+                throw new ImportException(t => t.ImportFrameTooBig);
+        }
+    }
+}
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Manager\Library\LibraryStore.cs ===
+using System.Drawing.Imaging;
+using Gwcd.Core.Animation;
+using Gwcd.Core.Settings;
+using Gwcd.Manager.Imaging;
+
+namespace Gwcd.Manager.Library;
+
+public sealed record LibraryItem(string Id, string Name, string Dir, string SourcePath)
+{
+    public string ThumbPath => Path.Combine(Dir, "thumb.png");
+    public string AnimationPath => Path.Combine(Dir, "anim.lcdanim");
+}
+
+/// <summary>
+/// A biblioteca de animaÃ§Ãµes. Cada item guarda o arquivo original (para reconverter quando a
+/// rotaÃ§Ã£o ou o enquadramento mudam), a animaÃ§Ã£o pronta para a tela e uma miniatura.
+/// </summary>
+public sealed class LibraryStore(AppPaths paths)
+{
+    public const int ThumbSize = 160;
+    private const string NameFile = "name.txt";
+    private const string SourcePrefix = "source";
+
+    public IReadOnlyList<LibraryItem> List()
+    {
+        if (!Directory.Exists(paths.LibraryDir))
+            return [];
+        var items = new List<(LibraryItem Item, DateTime Created)>();
+        foreach (var dir in Directory.EnumerateDirectories(paths.LibraryDir))
+        {
+            var item = TryRead(Path.GetFileName(dir));
+            if (item is not null && File.Exists(item.AnimationPath))
+                items.Add((item, Directory.GetCreationTimeUtc(dir)));
+        }
+        return items.OrderBy(x => x.Created).Select(x => x.Item).ToList();
+    }
+
+    public LibraryItem? TryRead(string? id)
+    {
+        if (!LibraryId.IsValid(id))
+            return null;
+        var dir = paths.ItemDir(id!);
+        if (!Directory.Exists(dir))
+            return null;
+        var source = Directory.EnumerateFiles(dir, SourcePrefix + ".*").FirstOrDefault();
+        if (source is null)
+            return null;
+        var nameFile = Path.Combine(dir, NameFile);
+        var name = File.Exists(nameFile) ? File.ReadAllText(nameFile).Trim() : id!;
+        return new LibraryItem(id!, name, dir, source);
+    }
+
+    /// <summary>Importa um arquivo. Em caso de erro nÃ£o deixa item pela metade na biblioteca.</summary>
+    public LibraryItem Add(string sourceFile, ImportOptions options, IProgress<double>? progress = null,
+        CancellationToken ct = default)
+    {
+        var id = LibraryId.New();
+        var dir = paths.ItemDir(id);
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var ext = Path.GetExtension(sourceFile).ToLowerInvariant();
+            var item = new LibraryItem(id, Path.GetFileNameWithoutExtension(sourceFile), dir,
+                Path.Combine(dir, SourcePrefix + ext));
+            File.Copy(sourceFile, item.SourcePath);
+            File.WriteAllText(Path.Combine(dir, NameFile), item.Name);
+            Build(item, options, progress, ct);
+            return item;
+        }
+        catch
+        {
+            TryDeleteDir(dir);
+            throw;
+        }
+    }
+
+    /// <summary>Reconverte a partir do original (apÃ³s mudar rotaÃ§Ã£o/enquadramento).</summary>
+    public void Build(LibraryItem item, ImportOptions options, IProgress<double>? progress = null,
+        CancellationToken ct = default)
+    {
+        var frames = FrameImporter.Import(item.SourcePath, options, progress, ct);
+        var tmp = item.AnimationPath + ".tmp";
+        using (var fs = File.Create(tmp))
+            LcdAnimationFormat.Write(fs, options.Width, options.Height, frames);
+        ReplaceOpenFile(tmp, item.AnimationPath);
+
+        using var thumb = FrameImporter.RenderThumbnail(item.SourcePath, ThumbSize, options.Fit);
+        thumb.Save(item.ThumbPath, ImageFormat.Png);
+    }
+
+    /// <summary>
+    /// Troca um arquivo que o player pode estar lendo. File.Move com overwrite falha com o destino
+    /// aberto; jÃ¡ apagar funciona (o player abre com FileShare.Delete) e, no Windows 10/11, libera o
+    /// nome na hora. O player continua lendo a versÃ£o antiga atÃ© receber o reload.
+    /// </summary>
+    internal static void ReplaceOpenFile(string source, string destination)
+    {
+        File.Delete(destination);
+        File.Move(source, destination);
+    }
+
+    public void Remove(string id)
+    {
+        if (!LibraryId.IsValid(id))
+            throw new ArgumentException("Id invÃ¡lido.", nameof(id));
+        TryDeleteDir(paths.ItemDir(id));
+    }
+
+    private static void TryDeleteDir(string dir)
+    {
+        // O player pode estar segurando o arquivo por alguns ms depois do reload.
+        for (var attempt = 0; attempt < 10; attempt++)
+        {
+            try
+            {
+                if (Directory.Exists(dir))
+                    Directory.Delete(dir, recursive: true);
+                return;
+            }
+            catch (IOException) when (attempt < 9)
+            {
+                Thread.Sleep(100);
+            }
+            catch (UnauthorizedAccessException) when (attempt < 9)
+            {
+                Thread.Sleep(100);
+            }
+        }
+    }
+}
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Manager\Services\PlayerControl.cs ===
+using System.Diagnostics;
+using Gwcd.Core.Ipc;
+using Gwcd.Core.Localization;
+using Gwcd.Core.Player;
+using Gwcd.Core.Settings;
+using Microsoft.Win32;
+
+namespace Gwcd.Manager.Services;
+
+/// <summary>Liga a janela ao player em segundo plano.</summary>
+/// <param name="runKey">Chave de HKCU com a inicializaÃ§Ã£o automÃ¡tica; os testes passam uma descartÃ¡vel.</param>
+public sealed class PlayerControl(AppPaths paths, string runKey = PlayerControl.WindowsRunKey)
+{
+    public const string WindowsRunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    public const string RunValue = "GWCD";
+
+    /// <summary>Nome da entrada nas versÃµes chamadas CoolerLCD; apontava para CoolerLcdPlayer.exe.</summary>
+    public const string LegacyRunValue = "CoolerLCD";
+
+    public static string PlayerExe => Path.Combine(AppContext.BaseDirectory, "GWCDPlayer.exe");
+
+    public bool PlayerExists => File.Exists(PlayerExe);
+
+    /// <summary>Aplica as configuraÃ§Ãµes: grava, garante o player rodando e manda ele recarregar.</summary>
+    public void Apply(AppSettings settings)
+    {
+        settings.Save(paths.SettingsFile);
+        if (PlayerIpc.IsPlayerRunning())
+            PlayerIpc.SignalReload();
+        else
+            StartPlayer();
+    }
+
+    /// <summary>Grava e, se o player estiver rodando, manda ele reler (sem iniciar se estiver parado).</summary>
+    public void Reload(AppSettings settings)
+    {
+        settings.Save(paths.SettingsFile);
+        PlayerIpc.SignalReload();
+    }
+
+    public void StartPlayer()
+    {
+        if (!PlayerExists || PlayerIpc.IsPlayerRunning())
+            return;
+        Process.Start(new ProcessStartInfo(PlayerExe) { UseShellExecute = false, WorkingDirectory = AppContext.BaseDirectory });
+    }
+
+    public void StopPlayer() => PlayerIpc.SignalStop();
+
+    public PlayerStatus ReadStatus(Texts t)
+    {
+        if (!PlayerIpc.IsPlayerRunning())
+            return new PlayerStatus(PlayerState.Idle, PlayerExists ? t.PlayerStopped : t.PlayerMissing);
+        try
+        {
+            return File.Exists(paths.StatusFile)
+                ? PlayerStatus.Parse(File.ReadAllText(paths.StatusFile), t)
+                : new PlayerStatus(PlayerState.Idle, t.Starting);
+        }
+        catch (IOException)
+        {
+            return new PlayerStatus(PlayerState.Idle, t.Starting);
+        }
+    }
+
+    public bool StartsWithWindows
+    {
+        get
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(runKey);
+            return key?.GetValue(RunValue) is string || key?.GetValue(LegacyRunValue) is string;
+        }
+        set
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(runKey);
+            key.DeleteValue(LegacyRunValue, throwOnMissingValue: false);
+            if (value)
+                key.SetValue(RunValue, $"\"{PlayerExe}\"");
+            else
+                key.DeleteValue(RunValue, throwOnMissingValue: false);
+        }
+    }
+
+    /// <summary>
+    /// Quem instalou a versÃ£o chamada CoolerLCD tem a entrada antiga, que aponta para um executÃ¡vel
+    /// que nÃ£o existe mais: troca pela nova, mantendo a escolha de iniciar com o Windows.
+    /// </summary>
+    public void MigrateLegacyAutostart()
+    {
+        using var key = Registry.CurrentUser.OpenSubKey(runKey);
+        if (key?.GetValue(LegacyRunValue) is string)
+            StartsWithWindows = true;
+    }
+}
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Manager\Ui\Controls.cs ===
+using System.ComponentModel;
+using System.Drawing.Drawing2D;
+using Gwcd.Core.Settings;
+
+namespace Gwcd.Manager.Ui;
+
+internal static class Theme
+{
+    public static readonly Color Background = Color.FromArgb(24, 25, 30);
+    public static readonly Color Panel = Color.FromArgb(33, 35, 42);
+    public static readonly Color PanelHover = Color.FromArgb(44, 47, 56);
+    public static readonly Color Border = Color.FromArgb(58, 61, 72);
+    public static readonly Color Text = Color.FromArgb(232, 234, 240);
+    public static readonly Color TextMuted = Color.FromArgb(150, 154, 168);
+    public static readonly Color Accent = Color.FromArgb(0, 190, 255);
+    public static readonly Color Ok = Color.FromArgb(70, 210, 120);
+    public static readonly Color Warn = Color.FromArgb(255, 180, 60);
+    public static readonly Color Error = Color.FromArgb(255, 95, 95);
+
+    private static readonly Dictionary<(float, FontStyle), Font> Fonts = [];
+
+    /// <summary>
+    /// Fontes em cache: sÃ£o usadas em todo OnPaint e cada uma segura um recurso GDI. Com trava porque
+    /// os testes criam controles em vÃ¡rias threads ao mesmo tempo (o app em si sÃ³ usa a thread da UI).
+    /// </summary>
+    public static Font Font(float size, FontStyle style = FontStyle.Regular)
+    {
+        lock (Fonts)
+        {
+            if (!Fonts.TryGetValue((size, style), out var font))
+                Fonts[(size, style)] = font = new Font("Segoe UI", size, style);
+            return font;
+        }
+    }
+}
+
+/// <summary>PrÃ©-visualizaÃ§Ã£o redonda, como a tela do cooler. Anima GIFs com o ImageAnimator.</summary>
+internal sealed class RoundPreview : Control
+{
+    private Image? _image;
+    private bool _animating;
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public FitMode Fit { get; set; } = FitMode.Fill;
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public string Placeholder { get; set; } = "";
+
+    public RoundPreview()
+    {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                 ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+        BackColor = Theme.Background;
+    }
+
+    /// <summary>Troca a imagem exibida. A imagem passa a ser deste controle (ele a descarta).</summary>
+    public void SetImage(Image? image)
+    {
+        StopAnimation();
+        _image?.Dispose();
+        _image = image;
+        StartAnimation();
+        Invalidate();
+    }
+
+    public void StartAnimation()
+    {
+        if (_image is not null && !_animating && ImageAnimator.CanAnimate(_image))
+        {
+            ImageAnimator.Animate(_image, OnFrameChanged);
+            _animating = true;
+        }
+    }
+
+    public void StopAnimation()
+    {
+        if (_image is not null && _animating)
+            ImageAnimator.StopAnimate(_image, OnFrameChanged);
+        _animating = false;
+    }
+
+    private void OnFrameChanged(object? sender, EventArgs e)
+    {
+        if (IsHandleCreated && !IsDisposed)
+            BeginInvoke(Invalidate);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.InterpolationMode = InterpolationMode.Bilinear;
+        var d = Math.Min(Width, Height) - 12;
+        var circle = new Rectangle((Width - d) / 2, (Height - d) / 2, d, d);
+
+        using (var bezel = new SolidBrush(Color.Black))
+            g.FillEllipse(bezel, Rectangle.Inflate(circle, 4, 4));
+
+        if (_image is not null)
+        {
+            ImageAnimator.UpdateFrames(_image);
+            using var clip = new GraphicsPath();
+            clip.AddEllipse(circle);
+            g.SetClip(clip);
+            var scale = Fit == FitMode.Fill
+                ? Math.Max((float)d / _image.Width, (float)d / _image.Height)
+                : Math.Min((float)d / _image.Width, (float)d / _image.Height);
+            float w = _image.Width * scale, h = _image.Height * scale;
+            g.DrawImage(_image, circle.X + (d - w) / 2, circle.Y + (d - h) / 2, w, h);
+            g.ResetClip();
+        }
+        else if (Placeholder.Length > 0)
+        {
+            TextRenderer.DrawText(g, Placeholder, Theme.Font(10), circle, Theme.TextMuted,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak);
+        }
+
+        using var ring = new Pen(Theme.Border, 3);
+        g.DrawEllipse(ring, Rectangle.Inflate(circle, 4, 4));
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            StopAnimation();
+            _image?.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+}
+
+/// <summary>
+/// Um item da biblioteca: miniatura redonda + nome. Clique toca na tela; o "Ã—" no canto remove.
+/// </summary>
+internal sealed class Tile : Control
+{
+    public const int TileWidth = 150;
+    public const int TileHeight = 182;
+    private const int RemoveSize = 26;
+    private const int RemoveMargin = 6;
+
+    private readonly Image? _thumb;
+    private bool _hover;
+    private bool _hoverRemove;
+    private bool _isCurrent;
+
+    /// <summary>Clique no cartÃ£o (fora do "Ã—"): tocar este item, ou abrir arquivos no cartÃ£o de adicionar.</summary>
+    public event EventHandler? Activated;
+
+    /// <summary>Clique no "Ã—" do canto.</summary>
+    public event EventHandler? RemoveRequested;
+
+    /// <summary>Ãrea do botÃ£o de remover; vazia no cartÃ£o de adicionar, que nÃ£o tem o que remover.</summary>
+    public Rectangle RemoveBounds => IsAddButton
+        ? Rectangle.Empty
+        : new Rectangle(Width - RemoveSize - RemoveMargin, RemoveMargin, RemoveSize, RemoveSize);
+
+    public string ItemId { get; }
+    public bool IsAddButton { get; }
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public bool IsCurrent
+    {
+        get => _isCurrent;
+        set { _isCurrent = value; Invalidate(); }
+    }
+
+    public Tile(string itemId, string name, Image? thumb, bool isAddButton = false)
+    {
+        ItemId = itemId;
+        Text = name;
+        _thumb = thumb;
+        IsAddButton = isAddButton;
+        Size = new Size(TileWidth, TileHeight);
+        Margin = new Padding(8);
+        Cursor = Cursors.Hand;
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                 ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+        BackColor = Theme.Background;
+        AccessibleName = name;
+        AccessibleRole = AccessibleRole.PushButton;
+    }
+
+    protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { _hover = _hoverRemove = false; Invalidate(); base.OnMouseLeave(e); }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        var overRemove = RemoveBounds.Contains(e.Location);
+        if (overRemove != _hoverRemove)
+        {
+            _hoverRemove = overRemove;
+            Invalidate(RemoveBounds);
+        }
+        base.OnMouseMove(e);
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (e.Button == MouseButtons.Left)
+            HandleLeftClick(e.Location);
+    }
+
+    /// <summary>Decide se o clique em <paramref name="point"/> Ã© para remover ou para tocar.</summary>
+    internal void HandleLeftClick(Point point)
+    {
+        if (RemoveBounds.Contains(point))
+            RemoveRequested?.Invoke(this, EventArgs.Empty);
+        else
+            Activated?.Invoke(this, EventArgs.Empty);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+
+        var card = new Rectangle(0, 0, Width - 1, Height - 1);
+        using (var path = Rounded(card, 12))
+        {
+            using var fill = new SolidBrush(_hover ? Theme.PanelHover : Theme.Panel);
+            g.FillPath(fill, path);
+            using var border = new Pen(_isCurrent ? Theme.Accent : Theme.Border, _isCurrent ? 2.5f : 1f);
+            g.DrawPath(border, path);
+        }
+
+        var circle = new Rectangle((Width - 124) / 2, 12, 124, 124);
+        if (IsAddButton)
+        {
+            using var dash = new Pen(_hover ? Theme.Accent : Theme.TextMuted, 2) { DashStyle = DashStyle.Dash };
+            g.DrawEllipse(dash, circle);
+            TextRenderer.DrawText(g, "+", Theme.Font(30), circle, _hover ? Theme.Accent : Theme.TextMuted,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        }
+        else if (_thumb is not null)
+        {
+            using var clip = new GraphicsPath();
+            clip.AddEllipse(circle);
+            g.SetClip(clip);
+            g.DrawImage(_thumb, circle);
+            g.ResetClip();
+            using var ring = new Pen(Color.Black, 2);
+            g.DrawEllipse(ring, circle);
+        }
+
+        var label = new Rectangle(8, 142, Width - 16, 34);
+        TextRenderer.DrawText(g, Text, Theme.Font(9, _isCurrent ? FontStyle.Bold : FontStyle.Regular), label,
+            _isCurrent ? Theme.Accent : Theme.Text,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.EndEllipsis | TextFormatFlags.WordBreak);
+
+        if (!IsAddButton)
+            DrawRemoveButton(g);
+    }
+
+    /// <summary>"Ã—" sempre visÃ­vel, discreto; vermelho quando o mouse estÃ¡ sobre ele.</summary>
+    private void DrawRemoveButton(Graphics g)
+    {
+        var r = RemoveBounds;
+        using (var fill = new SolidBrush(_hoverRemove ? Theme.Error : Color.FromArgb(200, Theme.Background)))
+            g.FillEllipse(fill, r);
+        using (var border = new Pen(_hoverRemove ? Theme.Error : Theme.Border))
+            g.DrawEllipse(border, r);
+
+        var inset = r.Width * 0.33f;
+        using var cross = new Pen(_hoverRemove ? Color.White : Theme.TextMuted, 2f)
+        {
+            StartCap = LineCap.Round, EndCap = LineCap.Round,
+        };
+        g.DrawLine(cross, r.Left + inset, r.Top + inset, r.Right - inset, r.Bottom - inset);
+        g.DrawLine(cross, r.Right - inset, r.Top + inset, r.Left + inset, r.Bottom - inset);
+    }
+
+    private static GraphicsPath Rounded(Rectangle r, int radius)
+    {
+        var p = new GraphicsPath();
+        var d = radius * 2;
+        p.AddArc(r.X, r.Y, d, d, 180, 90);
+        p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        p.CloseFigure();
+        return p;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+            _thumb?.Dispose();
+        base.Dispose(disposing);
+    }
+}
+
+/// <summary>
+/// CabeÃ§alho da biblioteca: botÃ£o encostado Ã  direita e a dica ocupando sÃ³ o espaÃ§o Ã  esquerda dele,
+/// quebrando linha quando falta largura (janela estreita ou escala de tela maior que 100%).
+/// </summary>
+internal static class HeaderLayout
+{
+    public const int Gap = 16;
+    private const int HintTop = 24;
+    private const int ButtonTop = 8;
+    private const int RightMargin = 4;
+    private const int BottomPadding = 8;
+    private const int MinHintWidth = 160;
+
+    public static void Apply(Control header, Label hint, Control button)
+    {
+        button.Location = new Point(header.Width - button.Width - RightMargin, ButtonTop);
+
+        // AutoSize com largura mÃ¡xima: o rÃ³tulo quebra em linhas em vez de passar por baixo do botÃ£o.
+        // Sem espaÃ§o Ãºtil ao lado do botÃ£o, a dica desce para baixo dele e usa a largura toda.
+        var beside = button.Left - Gap - hint.Left;
+        if (beside >= MinHintWidth)
+        {
+            hint.Top = HintTop;
+            hint.MaximumSize = new Size(beside, 0);
+        }
+        else
+        {
+            hint.Top = button.Bottom + 6;
+            hint.MaximumSize = new Size(Math.Max(1, header.Width - hint.Left - RightMargin), 0);
+        }
+
+        var height = Math.Max(button.Bottom, hint.Bottom) + BottomPadding;
+        if (header.Height != height)
+            header.Height = height;
+    }
+}
+
+/// <summary>Alinha pelo centro vertical os itens de uma linha (FlowLayoutPanel), usando a margem de cima.</summary>
+internal static class RowLayout
+{
+    /// <summary>
+    /// Centraliza <paramref name="items"/> na altura de <paramref name="reference"/>. Calculado a
+    /// partir das alturas reais, e nÃ£o de margens fixas, para continuar alinhado com outra escala
+    /// de tela ou quando o texto quebra em duas linhas.
+    /// </summary>
+    public static void CenterOn(Control reference, params Control[] items)
+    {
+        foreach (var item in items)
+        {
+            var top = reference.Margin.Top + (reference.Height - item.Height) / 2;
+            if (item.Margin.Top != top)
+                item.Margin = item.Margin with { Top = top };
+        }
+    }
+}
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Manager\Ui\MainForm.cs ===
+using Gwcd.Core.Ipc;
+using Gwcd.Core.Localization;
+using Gwcd.Core.Player;
+using Gwcd.Core.Settings;
+using Gwcd.Manager.Imaging;
+using Gwcd.Manager.Library;
+using Gwcd.Manager.Services;
+using static Gwcd.Manager.Ui.Widgets;
+
+namespace Gwcd.Manager.Ui;
+
+/// <summary>
+/// Janela de gerenciamento. SÃ³ existe enquanto estÃ¡ aberta: fechar a janela nÃ£o para a tela,
+/// quem toca Ã© o player em segundo plano.
+/// </summary>
+internal sealed class MainForm : Form
+{
+    private readonly AppPaths _paths = AppPaths.Default;
+    private readonly LibraryStore _library;
+    private readonly PlayerControl _player;
+    private AppSettings _settings;
+    private readonly Texts _texts;
+
+    private readonly Label _statusDot = new();
+    private readonly Label _statusText = new();
+    private readonly RoundPreview _preview = new();
+    private readonly Label _currentName = new();
+    private readonly Button _stopButton = new();
+    private readonly Button _settingsButton = new();
+    private readonly Button _monitorButton = new();
+    private MonitoringPage? _monitorPage;
+    private readonly Panel _content = new() { Dock = DockStyle.Fill };
+    private SettingsPage? _settingsPage;
+    private readonly FlowLayoutPanel _gallery = new();
+    private readonly Panel _progressPanel = new();
+    private readonly ProgressBar _progress = new();
+    private readonly Label _progressText = new();
+    private readonly System.Windows.Forms.Timer _statusTimer = new() { Interval = 1500 };
+    private readonly ContextMenuStrip _tileMenu = new();
+    private bool _busy;
+
+    /// <summary>
+    /// Preenchido quando a janela fecha para reabrir em outro idioma: os textos sÃ£o montados uma vez,
+    /// entÃ£o trocar de idioma recria a janela no mesmo lugar (ver Program).
+    /// </summary>
+    public WindowPlacement? ReopenAt { get; private set; }
+
+    public readonly record struct WindowPlacement(Rectangle Bounds, FormWindowState State);
+
+    public MainForm(WindowPlacement? placement = null)
+    {
+        _library = new LibraryStore(_paths);
+        _player = new PlayerControl(_paths);
+        _player.MigrateLegacyAutostart();
+        _settings = AppSettings.Load(_paths.SettingsFile);
+        _texts = Texts.For(_settings.Language);
+
+        Text = _texts.WindowTitle;
+        Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+        Size = new Size(1000, 660);
+        MinimumSize = new Size(840, 580);
+        StartPosition = FormStartPosition.CenterScreen;
+        if (placement is { } p)
+        {
+            StartPosition = FormStartPosition.Manual;
+            Bounds = p.Bounds;
+            WindowState = p.State == FormWindowState.Maximized ? FormWindowState.Maximized : FormWindowState.Normal;
+        }
+        BackColor = Theme.Background;
+        ForeColor = Theme.Text;
+        Font = Theme.Font(9.5f);
+        AllowDrop = true;
+
+        BuildLayout();
+        RefreshGallery();
+        UpdateCurrent();
+        WireDragAndDrop(this);
+
+        _statusTimer.Tick += (_, _) => RefreshStatus();
+        _statusTimer.Start();
+        RefreshStatus();
+
+        // Garante que o que estava tocando continue (ex.: player foi fechado).
+        if (_settings.Current is not null)
+            _player.StartPlayer();
+    }
+
+    // ---------------- layout ----------------
+
+    private void BuildLayout()
+    {
+        // CabeÃ§alho
+        var header = new Panel { Dock = DockStyle.Top, Height = 72, BackColor = Theme.Panel, Padding = new Padding(24, 0, 24, 0) };
+        var title = new Label
+        {
+            Text = "GWCD", Font = Theme.Font(17, FontStyle.Bold), ForeColor = Theme.Text,
+            AutoSize = true, Location = new Point(22, 10),
+        };
+        var subtitle = new Label
+        {
+            Text = _texts.Subtitle, ForeColor = Theme.TextMuted,
+            AutoSize = true, Location = new Point(25, 44),
+        };
+        var status = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Right, AutoSize = true, FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false, Padding = new Padding(0, 17, 0, 0), BackColor = Theme.Panel,
+        };
+        _statusDot.Text = "â—";
+        _statusDot.AutoSize = true;
+        _statusDot.Font = Theme.Font(12);
+        _statusDot.Margin = new Padding(0, 0, 4, 0);
+        _statusText.AutoSize = true;
+        _statusText.MaximumSize = new Size(420, 0);
+        _statusText.Margin = new Padding(0, 0, 20, 0);
+        _statusText.ForeColor = Theme.Text;
+        StyleButton(_settingsButton, _texts.SettingsButton, primary: false);
+        _settingsButton.Width = 160;
+        _settingsButton.Margin = new Padding(0);
+        // Com as configuraÃ§Ãµes abertas o botÃ£o fica destacado (nÃ£o desativado: o cinza de desativado
+        // some no fundo escuro) e clicar nele de novo volta para a biblioteca.
+        _settingsButton.Click += (_, _) =>
+        {
+            if (_settingsPage is null)
+                OpenSettings();
+            else
+                CloseSettings();
+        };
+        StyleButton(_monitorButton, "Monitoramento", primary: false); _monitorButton.Width = 145; _monitorButton.Margin = new Padding(0, 0, 10, 0); _monitorButton.Click += (_, _) => { if (_monitorPage is null) { if (_settingsPage is not null) CloseSettings(); _monitorPage = new MonitoringPage(() => { Controls.Remove(_monitorPage); _monitorPage.Dispose(); _monitorPage = null; _content.Visible = true; }); _content.Visible = false; Controls.Add(_monitorPage); _monitorPage.BringToFront(); } else { Controls.Remove(_monitorPage); _monitorPage.Dispose(); _monitorPage = null; _content.Visible = true; } };
+        status.Controls.AddRange([_statusDot, _statusText, _monitorButton, _settingsButton]);
+        RowLayout.CenterOn(_settingsButton, _statusDot, _statusText);
+        header.Controls.AddRange([status, title, subtitle]);
+
+        // Coluna esquerda: o que estÃ¡ na tela
+        var left = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Left, Width = 330, FlowDirection = FlowDirection.TopDown, WrapContents = false,
+            Padding = new Padding(28, 20, 20, 20), BackColor = Theme.Background, AutoScroll = true,
+        };
+        left.Controls.Add(SectionLabel(_texts.NowOnScreen));
+        _preview.Size = new Size(270, 270);
+        _preview.Margin = new Padding(0, 6, 0, 6);
+        _preview.Placeholder = _texts.NothingPlaying;
+        left.Controls.Add(_preview);
+
+        _currentName.AutoSize = false;
+        _currentName.Size = new Size(270, 26);
+        _currentName.TextAlign = ContentAlignment.MiddleCenter;
+        _currentName.Font = Theme.Font(11, FontStyle.Bold);
+        left.Controls.Add(_currentName);
+
+        StyleButton(_stopButton, _texts.StopAnimation, primary: false);
+        _stopButton.Width = 270;
+        _stopButton.Click += (_, _) => Play(null);
+        left.Controls.Add(_stopButton);
+
+        // Ãrea da biblioteca
+        var right = new Panel { Dock = DockStyle.Fill, Padding = new Padding(12, 20, 24, 12), BackColor = Theme.Background };
+        var libHeader = new Panel { Dock = DockStyle.Top, Height = 64 };
+        var libTitle = new Label { Text = _texts.Library, Font = Theme.Font(9, FontStyle.Bold), ForeColor = Theme.TextMuted, AutoSize = true, Location = new Point(8, 0) };
+        var libHint = new Label
+        {
+            Text = _texts.LibraryHint,
+            ForeColor = Theme.TextMuted, AutoSize = true, Location = new Point(8, 24),
+        };
+        var addButton = new Button();
+        StyleButton(addButton, _texts.AddGifButton, primary: true);
+        addButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        addButton.Click += (_, _) => PickFiles();
+        libHeader.Controls.AddRange([libTitle, libHint, addButton]);
+        libHeader.Resize += (_, _) => HeaderLayout.Apply(libHeader, libHint, addButton);
+
+        _gallery.Dock = DockStyle.Fill;
+        _gallery.AutoScroll = true;
+        _gallery.BackColor = Theme.Background;
+        _gallery.Padding = new Padding(0, 4, 0, 4);
+        right.Controls.Add(_gallery);
+        right.Controls.Add(libHeader);
+
+        // Barra de progresso (importaÃ§Ã£o / reconversÃ£o)
+        _progressPanel.Dock = DockStyle.Bottom;
+        _progressPanel.Height = 44;
+        _progressPanel.BackColor = Theme.Panel;
+        _progressPanel.Visible = false;
+        _progressPanel.Padding = new Padding(24, 12, 24, 12);
+        _progress.Dock = DockStyle.Right;
+        _progress.Width = 300;
+        _progressText.Dock = DockStyle.Fill;
+        _progressText.TextAlign = ContentAlignment.MiddleLeft;
+        _progressPanel.Controls.AddRange([_progressText, _progress]);
+
+        var removeItem = new ToolStripMenuItem(_texts.MenuRemove);
+        removeItem.Click += async (_, _) =>
+        {
+            if (_tileMenu.SourceControl is Tile t)
+                await Remove(t.ItemId, t.Text);
+        };
+        var playItem = new ToolStripMenuItem(_texts.MenuShowOnScreen);
+        playItem.Click += (_, _) =>
+        {
+            if (_tileMenu.SourceControl is Tile t)
+                Play(t.ItemId);
+        };
+        _tileMenu.Items.AddRange([playItem, removeItem]);
+
+        // Biblioteca + coluna esquerda ficam num painel sÃ³, que some enquanto as configuraÃ§Ãµes estÃ£o abertas.
+        _content.Controls.Add(right);
+        _content.Controls.Add(left);
+        Controls.Add(_content);
+        Controls.Add(_progressPanel);
+        Controls.Add(header);
+    }
+
+    // ---------------- estado ----------------
+
+    private void RefreshGallery()
+    {
+        _gallery.SuspendLayout();
+        foreach (Control c in _gallery.Controls.Cast<Control>().ToList())
+            c.Dispose();
+        _gallery.Controls.Clear();
+
+        var add = new Tile("", _texts.AddGif, null, isAddButton: true);
+        add.Activated += (_, _) => PickFiles();
+        _gallery.Controls.Add(add);
+
+        foreach (var item in _library.List())
+        {
+            var tile = new Tile(item.Id, item.Name, LoadThumb(item.ThumbPath)) { IsCurrent = item.Id == _settings.Current };
+            tile.Activated += (_, _) => Play(item.Id);
+            tile.RemoveRequested += async (_, _) => await Remove(item.Id, item.Name);
+            tile.ContextMenuStrip = _tileMenu;
+            _gallery.Controls.Add(tile);
+        }
+        _gallery.ResumeLayout();
+        WireDragAndDrop(_gallery);
+    }
+
+    private static Image? LoadThumb(string path)
+    {
+        try
+        {
+            // CÃ³pia em memÃ³ria: nÃ£o deixa o arquivo travado (precisa poder apagar/regravar).
+            using var ms = new MemoryStream(File.ReadAllBytes(path));
+            using var img = Image.FromStream(ms);
+            return new Bitmap(img);
+        }
+        catch (Exception e) when (e is IOException or ArgumentException or OutOfMemoryException)
+        {
+            return null;
+        }
+    }
+
+    private void UpdateCurrent()
+    {
+        var item = _library.TryRead(_settings.Current);
+        _preview.Fit = _settings.Fit;
+        Image? image = null;
+        if (item is not null)
+        {
+            try
+            {
+                image = Image.FromFile(item.SourcePath);
+            }
+            catch (Exception e) when (e is IOException or OutOfMemoryException or ArgumentException)
+            {
+                image = null;
+            }
+        }
+        _preview.SetImage(image);
+        _currentName.Text = item?.Name ?? "";
+        _stopButton.Enabled = item is not null;
+        foreach (var tile in _gallery.Controls.OfType<Tile>())
+            tile.IsCurrent = item is not null && tile.ItemId == item.Id;
+    }
+
+    private void RefreshStatus()
+    {
+        var status = _player.ReadStatus(_texts);
+        _statusDot.ForeColor = status.State switch
+        {
+            PlayerState.Playing => Theme.Ok,
+            PlayerState.NoDevice => Theme.Warn,
+            PlayerState.Error => Theme.Error,
+            _ => Theme.TextMuted,
+        };
+        _statusText.Text = status.Message;
+        RowLayout.CenterOn(_settingsButton, _statusDot, _statusText); // a mensagem pode quebrar linha
+    }
+
+    // ---------------- aÃ§Ãµes ----------------
+
+    private void Play(string? id)
+    {
+        if (_busy)
+            return;
+        _settings = _settings with { Current = id };
+        _player.Apply(_settings);
+        UpdateCurrent();
+        RefreshStatus();
+    }
+
+    private void PickFiles()
+    {
+        if (_busy)
+            return;
+        using var dialog = new OpenFileDialog
+        {
+            Title = _texts.PickFilesTitle,
+            Filter = _texts.PickFilesFilter,
+            Multiselect = true,
+        };
+        if (dialog.ShowDialog(this) == DialogResult.OK)
+            _ = AddFiles(dialog.FileNames);
+    }
+
+    private async Task AddFiles(IReadOnlyList<string> files)
+    {
+        if (_busy)
+            return;
+        var supported = files.Where(f => FrameImporter.SupportedExtensions.Contains(Path.GetExtension(f).ToLowerInvariant())).ToList();
+        if (supported.Count == 0)
+        {
+            MessageBox.Show(this, _texts.NoSupportedFiles, TrayText.AppName,
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        var options = ImportOptions.From(_settings);
+        var errors = new List<string>();
+        LibraryItem? last = null;
+        await RunBusy(async report =>
+        {
+            for (var i = 0; i < supported.Count; i++)
+            {
+                var file = supported[i];
+                var prefix = supported.Count > 1 ? $"({i + 1}/{supported.Count}) " : "";
+                report(prefix + _texts.Converting(Path.GetFileName(file)), 0);
+                try
+                {
+                    last = await Task.Run(() => _library.Add(file, options,
+                        new Progress<double>(p => report(prefix + _texts.Converting(Path.GetFileName(file)), p))));
+                }
+                catch (Exception e) when (e is ImportException or IOException or UnauthorizedAccessException)
+                {
+                    errors.Add($"{Path.GetFileName(file)}: {ErrorText(e)}");
+                }
+            }
+        });
+
+        RefreshGallery();
+        if (last is not null)
+            Play(last.Id); // quem adiciona um GIF quase sempre quer vÃª-lo na tela
+        if (errors.Count > 0)
+            MessageBox.Show(this, _texts.SomeFilesFailed + "\n\n" + string.Join("\n", errors),
+                TrayText.AppName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    }
+
+    private async Task Remove(string id, string name)
+    {
+        if (_busy)
+            return;
+        if (MessageBox.Show(this, _texts.ConfirmRemove(name), TrayText.AppName,
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+            return;
+
+        if (_settings.Current == id)
+            Play(null); // solta o arquivo no player e na prÃ©-visualizaÃ§Ã£o antes de apagar
+        await RunBusy(async report =>
+        {
+            report(_texts.Removing(name), 0);
+            await Task.Run(() => _library.Remove(id));
+        });
+        RefreshGallery();
+    }
+
+    /// <summary>Mostra as configuraÃ§Ãµes no lugar da biblioteca, na prÃ³pria janela.</summary>
+    private void OpenSettings()
+    {
+        if (_busy || _settingsPage is not null)
+            return;
+        _settingsPage = new SettingsPage(_settings, _player.StartsWithWindows, _texts);
+        _settingsPage.Saved += async (_, _) => await SaveSettings();
+        _settingsPage.BackRequested += (_, _) => CloseSettings();
+        SetActive(_settingsButton, true);
+        _content.Visible = false;
+        Controls.Add(_settingsPage);
+        _settingsPage.BringToFront(); // o Dock = Fill tem de ser resolvido depois do cabeÃ§alho
+        _settingsPage.Focus();
+        _preview.StopAnimation();
+    }
+
+    private void CloseSettings()
+    {
+        if (_settingsPage is null)
+            return;
+        Controls.Remove(_settingsPage);
+        _settingsPage.Dispose();
+        _settingsPage = null;
+        _content.Visible = true;
+        SetActive(_settingsButton, false);
+        if (WindowState != FormWindowState.Minimized)
+            _preview.StartAnimation();
+    }
+
+    private async Task SaveSettings()
+    {
+        if (_settingsPage is null)
+            return;
+        var autostart = _settingsPage.StartsWithWindows;
+        var updated = _settingsPage.Result with { Current = _settings.Current };
+        CloseSettings();
+
+        if (autostart != _player.StartsWithWindows)
+            _player.StartsWithWindows = autostart;
+        if (updated == _settings)
+            return;
+        var rebuild = updated.ChangesConversion(_settings);
+        var languageChanged = updated.Language != _settings.Language;
+        _settings = updated;
+        if (rebuild)
+            await RebuildLibrary(); // grava e avisa o player no fim
+        else
+            _player.Reload(_settings); // o player tambÃ©m mostra textos (Ã­cone, status)
+
+        if (languageChanged)
+        {
+            ReopenAt = new WindowPlacement(WindowState == FormWindowState.Normal ? Bounds : RestoreBounds, WindowState);
+            Close();
+        }
+    }
+
+    /// <summary>Erro de importaÃ§Ã£o no idioma escolhido; os do sistema jÃ¡ vÃªm no idioma do Windows.</summary>
+    private string ErrorText(Exception e) => e is ImportException ie ? ie.Describe(_texts) : e.Message;
+
+    /// <summary>RotaÃ§Ã£o, enquadramento e qualidade ficam "gravados" nos quadros: reconverte tudo.</summary>
+    private async Task RebuildLibrary()
+    {
+        _preview.Fit = _settings.Fit;
+        _preview.Invalidate();
+
+        var items = _library.List();
+        var options = ImportOptions.From(_settings);
+        var errors = new List<string>();
+        await RunBusy(async report =>
+        {
+            for (var i = 0; i < items.Count; i++)
+            {
+                var item = items[i];
+                var prefix = _texts.ApplyingSettings(i + 1, items.Count, item.Name);
+                try
+                {
+                    await Task.Run(() => _library.Build(item, options, new Progress<double>(p => report(prefix, p))));
+                }
+                catch (Exception e) when (e is ImportException or IOException or UnauthorizedAccessException)
+                {
+                    errors.Add($"{item.Name}: {ErrorText(e)}");
+                }
+            }
+        });
+        _player.Apply(_settings);
+        RefreshGallery();
+        UpdateCurrent();
+        if (errors.Count > 0)
+            MessageBox.Show(this, string.Join("\n", errors), TrayText.AppName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    }
+
+    private async Task RunBusy(Func<Action<string, double>, Task> work)
+    {
+        _busy = true;
+        UseWaitCursor = true;
+        _settingsButton.Enabled = _gallery.Enabled = false;
+        _progressPanel.Visible = true;
+        void Report(string text, double fraction)
+        {
+            _progressText.Text = text;
+            _progress.Value = (int)Math.Clamp(fraction * 100, 0, 100);
+        }
+        try
+        {
+            await work(Report);
+        }
+        finally
+        {
+            _progressPanel.Visible = false;
+            _settingsButton.Enabled = _gallery.Enabled = true;
+            UseWaitCursor = false;
+            _busy = false;
+        }
+    }
+
+    // ---------------- arrastar e soltar ----------------
+
+    private void WireDragAndDrop(Control root)
+    {
+        foreach (var c in Descendants(root).Prepend(root))
+        {
+            c.AllowDrop = true;
+            c.DragEnter -= OnDragEnter;
+            c.DragDrop -= OnDragDrop;
+            c.DragEnter += OnDragEnter;
+            c.DragDrop += OnDragDrop;
+        }
+    }
+
+    private static IEnumerable<Control> Descendants(Control c) =>
+        c.Controls.Cast<Control>().SelectMany(child => Descendants(child).Prepend(child));
+
+    private void OnDragEnter(object? sender, DragEventArgs e) =>
+        e.Effect = !_busy && e.Data?.GetDataPresent(DataFormats.FileDrop) == true ? DragDropEffects.Copy : DragDropEffects.None;
+
+    private void OnDragDrop(object? sender, DragEventArgs e)
+    {
+        if (e.Data?.GetData(DataFormats.FileDrop) is string[] files)
+            _ = AddFiles(files);
+    }
+
+    // ---------------- ciclo de vida ----------------
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        base.OnFormClosing(e);
+        // No desligamento do Windows nÃ£o faz sentido subir nem parar nada.
+        // Reabrindo em outro idioma: nada de subir ou parar o player.
+        if (e.Cancel || e.CloseReason != CloseReason.UserClosing || ReopenAt is not null)
+            return;
+        if (_settings.OnClose == CloseAction.StopAndExit)
+        {
+            _player.StopPlayer();
+            return;
+        }
+        // Fechar a janela manda o app para a bandeja: quem fica lÃ¡ Ã© o player (poucos MB), nÃ£o esta
+        // janela. Ele pode nÃ£o estar rodando (nada selecionado, ou "Parar a tela e sair" no Ã­cone),
+        // entÃ£o Ã© iniciado aqui; sem animaÃ§Ã£o ele sÃ³ espera, com o Ã­cone para reabrir a janela.
+        _player.StartPlayer();
+    }
+
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        // Minimizada (ou escondida atrÃ¡s das configuraÃ§Ãµes) nÃ£o gasta CPU animando a prÃ©-visualizaÃ§Ã£o.
+        if (WindowState == FormWindowState.Minimized || _settingsPage is not null)
+            _preview.StopAnimation();
+        else
+            _preview.StartAnimation();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _statusTimer.Dispose();
+            _tileMenu.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+}
+
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Manager\Ui\MonitoringPage.cs ===
+using System.Drawing.Drawing2D;
+using static Gwcd.Manager.Ui.Widgets;
+
+namespace Gwcd.Manager.Ui;
+
+internal sealed class MonitoringPage : Panel
+{
+    private readonly string _overlayPath;
+    private readonly Button _btnActive = new() { Width = 360, Height = 38 };
+    private bool _isActive;
+    private readonly ComboBox _cmbFont = new() { Width = 175, DropDownStyle = ComboBoxStyle.DropDownList };
+    private readonly CheckBox _chkBold = new() { Text = "Negrito", AutoSize = true, ForeColor = Theme.Text };
+    private readonly NumericUpDown _numSize = new() { Minimum = 8, Maximum = 120, Value = 22, Width = 62 };
+    private readonly NumericUpDown _numW = new() { Minimum = 0, Maximum = 400, Value = 160, Width = 65 };
+    private readonly NumericUpDown _numH = new() { Minimum = 0, Maximum = 150, Value = 46, Width = 60 };
+    private readonly NumericUpDown _numAlpha = new() { Minimum = 0, Maximum = 255, Value = 180, Width = 62 };
+    private readonly Button _btnTxtColor = new() { Text = "Cor Texto", Width = 100, Height = 30, FlatStyle = FlatStyle.Flat, BackColor = Color.White, ForeColor = Color.Black };
+    private readonly Button _btnBgColor = new() { Text = "Cor Fundo", Width = 100, Height = 30, FlatStyle = FlatStyle.Flat, BackColor = Color.Black, ForeColor = Color.White };
+
+    private readonly CheckBox _chkCpu = new() { Text = "CPU", AutoSize = true, ForeColor = Theme.Text, Checked = true };
+    private readonly TextBox _txtCpuFmt = new() { Width = 105, Text = "CPU {v}%" };
+    private int _cpuX = 240, _cpuY = 90;
+
+    private readonly CheckBox _chkGpu = new() { Text = "GPU", AutoSize = true, ForeColor = Theme.Text, Checked = true };
+    private readonly TextBox _txtGpuFmt = new() { Width = 105, Text = "GPU {v}%" };
+    private int _gpuX = 240, _gpuY = 390;
+
+    private readonly CheckBox _chkRam = new() { Text = "RAM", AutoSize = true, ForeColor = Theme.Text, Checked = false };
+    private readonly TextBox _txtRamFmt = new() { Width = 105, Text = "RAM {v}%" };
+    private int _ramX = 240, _ramY = 240;
+
+    private readonly ScreenCanvas _canvas;
+    private bool _loading;
+    private readonly System.Windows.Forms.Timer _saveTimer = new() { Interval = 200 };
+
+    public MonitoringPage(Action onClose)
+    {
+        Dock = DockStyle.Fill; BackColor = Theme.Background; Padding = new Padding(28, 16, 28, 16); AutoScroll = true;
+        _overlayPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GWCD", "overlay.txt");
+        foreach (var fam in FontFamily.Families) _cmbFont.Items.Add(fam.Name);
+        if (_cmbFont.Items.Contains("Segoe UI")) _cmbFont.SelectedItem = "Segoe UI"; else if (_cmbFont.Items.Count > 0) _cmbFont.SelectedIndex = 0;
+
+        _canvas = new ScreenCanvas(this) { Size = new Size(280, 280), Margin = new Padding(0, 4, 24, 0) };
+
+        var root = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, BackColor = Theme.Background };
+        var header = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight, WrapContents = false, Margin = new Padding(0, 0, 0, 12) };
+        var title = new Label { Text = "EDITOR VISUAL DE MONITORAMENTO", Font = Theme.Font(11.5f, FontStyle.Bold), ForeColor = Theme.Text, AutoSize = true, Margin = new Padding(0, 6, 20, 0) };
+        var btnBack = new Button(); StyleButton(btnBack, "Voltar", primary: false); btnBack.Width = 110; btnBack.Click += (_, _) => onClose();
+        header.Controls.AddRange([title, btnBack]);
+        root.Controls.Add(header);
+
+        var body = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight, WrapContents = false };
+        var leftCol = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false };
+        leftCol.Controls.Add(_canvas);
+        leftCol.Controls.Add(new Label { Text = "Arraste CPU, GPU ou RAM com o mouse dentro do círculo", ForeColor = Theme.TextMuted, AutoSize = true, Margin = new Padding(0, 8, 0, 0) });
+        body.Controls.Add(leftCol);
+
+        var rightCol = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false };
+        UpdateActiveBtn(); _btnActive.Margin = new Padding(0, 0, 0, 12);
+        _btnActive.Click += (_, _) => { _isActive = !_isActive; UpdateActiveBtn(); SaveToFile(); };
+        rightCol.Controls.Add(_btnActive);
+
+        var r1 = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight, WrapContents = false, Margin = new Padding(0, 0, 0, 8) };
+        r1.Controls.Add(_cmbFont); r1.Controls.Add(_numSize); _chkBold.Margin = new Padding(8, 4, 8, 0); r1.Controls.Add(_chkBold);
+        rightCol.Controls.Add(r1);
+
+        var r2 = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight, WrapContents = false, Margin = new Padding(0, 0, 0, 12) };
+        r2.Controls.Add(new Label { Text = "Fundo L:", AutoSize = true, ForeColor = Theme.TextMuted, Margin = new Padding(0, 5, 4, 0) }); r2.Controls.Add(_numW);
+        r2.Controls.Add(new Label { Text = "A:", AutoSize = true, ForeColor = Theme.TextMuted, Margin = new Padding(8, 5, 4, 0) }); r2.Controls.Add(_numH);
+        r2.Controls.Add(new Label { Text = "Opac:", AutoSize = true, ForeColor = Theme.TextMuted, Margin = new Padding(8, 5, 4, 0) }); r2.Controls.Add(_numAlpha);
+        rightCol.Controls.Add(r2);
+
+        var r3 = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight, WrapContents = false, Margin = new Padding(0, 0, 0, 14) };
+        _btnTxtColor.Margin = new Padding(0, 0, 10, 0); r3.Controls.Add(_btnTxtColor); r3.Controls.Add(_btnBgColor);
+        var btnCenter = new Button(); StyleButton(btnCenter, "Centralizar X", primary: false); btnCenter.Width = 120; btnCenter.Height = 30; btnCenter.Margin = new Padding(10, 0, 0, 0);
+        btnCenter.Click += (_, _) => { _cpuX = 240; _gpuX = 240; _ramX = 240; _canvas.Invalidate(); SaveToFile(); };
+        r3.Controls.Add(btnCenter);
+        rightCol.Controls.Add(r3);
+        var rItems = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight, WrapContents = false };
+        void AddItemBox(CheckBox chk, TextBox fmt) { var p = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = new Padding(0, 0, 16, 0) }; chk.Font = Theme.Font(9.5f, FontStyle.Bold); p.Controls.Add(chk); p.Controls.Add(fmt); rItems.Controls.Add(p); }
+        AddItemBox(_chkCpu, _txtCpuFmt); AddItemBox(_chkGpu, _txtGpuFmt); AddItemBox(_chkRam, _txtRamFmt);
+        rightCol.Controls.Add(rItems);
+
+        body.Controls.Add(rightCol);
+        root.Controls.Add(body);
+        Controls.Add(root);
+
+        _saveTimer.Tick += (_, _) => { _saveTimer.Stop(); FlushToFile(); };
+        LoadFromFile();
+        foreach (var c in new[] { _chkBold, _chkCpu, _chkGpu, _chkRam }) c.CheckedChanged += (_, _) => { _canvas.Invalidate(); SaveToFile(); };
+        foreach (var n in new[] { _numSize, _numW, _numH, _numAlpha }) n.ValueChanged += (_, _) => { _canvas.Invalidate(); SaveToFile(); };
+        foreach (var tb in new[] { _txtCpuFmt, _txtGpuFmt, _txtRamFmt }) tb.TextChanged += (_, _) => { _canvas.Invalidate(); SaveToFile(); };
+        _cmbFont.SelectedIndexChanged += (_, _) => { _canvas.Invalidate(); SaveToFile(); };
+        _btnTxtColor.Click += (_, _) => { using var d = new ColorDialog { Color = _btnTxtColor.BackColor, FullOpen = true }; if (d.ShowDialog(this) == DialogResult.OK) { _btnTxtColor.BackColor = d.Color; _canvas.Invalidate(); SaveToFile(); } };
+        _btnBgColor.Click += (_, _) => { using var d = new ColorDialog { Color = _btnBgColor.BackColor, FullOpen = true }; if (d.ShowDialog(this) == DialogResult.OK) { _btnBgColor.BackColor = d.Color; _canvas.Invalidate(); SaveToFile(); } };
+    }
+
+    private void SaveToFile() { if (!_loading) { _saveTimer.Stop(); _saveTimer.Start(); } }
+
+    private void FlushToFile()
+    {
+        string txtHex = $"#{_btnTxtColor.BackColor.R:X2}{_btnTxtColor.BackColor.G:X2}{_btnTxtColor.BackColor.B:X2}";
+        string bgHex = $"#{_btnBgColor.BackColor.R:X2}{_btnBgColor.BackColor.G:X2}{_btnBgColor.BackColor.B:X2}";
+        string s = $"Ativo={(_isActive ? "sim" : "nao")}\r\nFonte={_cmbFont.SelectedItem}\r\nTamanho={_numSize.Value}\r\nNegrito={(_chkBold.Checked ? "sim" : "nao")}\r\nLarguraFundo={_numW.Value}\r\nAlturaFundo={_numH.Value}\r\nCorTexto={txtHex}\r\nCorFundo={bgHex}\r\nOpacidadeFundo={_numAlpha.Value}\r\nCpuAtivo={(_chkCpu.Checked ? "sim" : "nao")}\r\nCpuX={_cpuX}\r\nCpuY={_cpuY}\r\nCpuFmt={_txtCpuFmt.Text}\r\nGpuAtivo={(_chkGpu.Checked ? "sim" : "nao")}\r\nGpuX={_gpuX}\r\nGpuY={_gpuY}\r\nGpuFmt={_txtGpuFmt.Text}\r\nRamAtivo={(_chkRam.Checked ? "sim" : "nao")}\r\nRamX={_ramX}\r\nRamY={_ramY}\r\nRamFmt={_txtRamFmt.Text}\r\n";
+        try { Directory.CreateDirectory(Path.GetDirectoryName(_overlayPath)!); var tmp = _overlayPath + ".tmp"; File.WriteAllText(tmp, s); File.Move(tmp, _overlayPath, overwrite: true); } catch { }
+    }
+
+    private void LoadFromFile()
+    {
+        _loading = true;
+        try
+        {
+            if (!File.Exists(_overlayPath)) { FlushToFile(); return; }
+            foreach (var raw in File.ReadAllLines(_overlayPath))
+            {
+                var p = raw.Split('=', 2); if (p.Length < 2) continue;
+                var k = p[0].Trim().Trim('\uFEFF').ToLowerInvariant(); var v = p[1].Trim();
+                switch (k)
+                {
+                    case "ativo": _isActive = v.Equals("sim", StringComparison.OrdinalIgnoreCase); UpdateActiveBtn(); break;
+                    case "fonte": if (_cmbFont.Items.Contains(v)) _cmbFont.SelectedItem = v; break;
+                    case "tamanho": if (decimal.TryParse(v, out var sz)) _numSize.Value = Math.Clamp(sz, 8, 120); break;
+                    case "negrito": _chkBold.Checked = v == "sim"; break;
+                    case "largurafundo": if (decimal.TryParse(v, out var bw)) _numW.Value = Math.Clamp(bw, 0, 400); break;
+                    case "alturafundo": if (decimal.TryParse(v, out var bh)) _numH.Value = Math.Clamp(bh, 0, 150); break;
+                    case "opacidadefundo": if (decimal.TryParse(v, out var al)) _numAlpha.Value = Math.Clamp(al, 0, 255); break;
+                    case "cortexto": try { _btnTxtColor.BackColor = ColorTranslator.FromHtml(v); } catch { } break;
+                    case "corfundo": try { _btnBgColor.BackColor = ColorTranslator.FromHtml(v); } catch { } break;
+                    case "cpuativo": _chkCpu.Checked = v == "sim"; break;
+                    case "cpux": if (int.TryParse(v, out var cx)) _cpuX = Math.Clamp(cx, 0, 480); break;
+                    case "cpuy": if (int.TryParse(v, out var cy)) _cpuY = Math.Clamp(cy, 0, 480); break;
+                    case "cpufmt": _txtCpuFmt.Text = v; break;
+                    case "gpuativo": _chkGpu.Checked = v == "sim"; break;
+                    case "gpux": if (int.TryParse(v, out var gx)) _gpuX = Math.Clamp(gx, 0, 480); break;
+                    case "gpuy": if (int.TryParse(v, out var gy)) _gpuY = Math.Clamp(gy, 0, 480); break;
+                    case "gpufmt": _txtGpuFmt.Text = v; break;
+                    case "ramativo": _chkRam.Checked = v == "sim"; break;
+                    case "ramx": if (int.TryParse(v, out var rx)) _ramX = Math.Clamp(rx, 0, 480); break;
+                    case "ramy": if (int.TryParse(v, out var ry)) _ramY = Math.Clamp(ry, 0, 480); break;
+                    case "ramfmt": _txtRamFmt.Text = v; break;
+                }
+            }
+        }
+        finally { _loading = false; _canvas.Invalidate(); }
+    }
+
+    private void UpdateActiveBtn()
+    {
+        _btnActive.Text = _isActive ? "Monitoramento: ATIVADO (Clique para desligar)" : "Monitoramento: DESLIGADO (Clique para ativar)";
+        _btnActive.FlatStyle = FlatStyle.Flat; _btnActive.FlatAppearance.BorderSize = 0; _btnActive.ForeColor = Color.White;
+        _btnActive.BackColor = _isActive ? Color.FromArgb(35, 134, 54) : Color.FromArgb(60, 63, 68);
+        _btnActive.Font = Theme.Font(10, FontStyle.Bold); _btnActive.Invalidate();
+    }
+
+    private sealed class ScreenCanvas : Control
+    {
+        private readonly MonitoringPage _p;
+        private int _dragTarget; // 1=CPU, 2=GPU, 3=RAM
+        public ScreenCanvas(MonitoringPage p) { _p = p; DoubleBuffered = true; Cursor = Cursors.Hand; }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Theme.Background);
+            using var circleBg = new SolidBrush(Color.FromArgb(22, 24, 28));
+            using var border = new Pen(Color.FromArgb(80, 85, 95), 2);
+            g.FillEllipse(circleBg, 2, 2, Width - 5, Height - 5);
+            g.DrawEllipse(border, 2, 2, Width - 5, Height - 5);
+
+            float scale = Width / 480f;
+            using var font = new Font(_p._cmbFont.SelectedItem?.ToString() ?? "Segoe UI", (float)_p._numSize.Value * scale, _p._chkBold.Checked ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel);
+            using var bgBrush = new SolidBrush(Color.FromArgb((int)_p._numAlpha.Value, _p._btnBgColor.BackColor));
+            using var txtBrush = new SolidBrush(_p._btnTxtColor.BackColor);
+            using var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+
+            void DrawNode(bool on, string label, int x, int y)
+            {
+                if (!on) return;
+                float bw = Math.Max(40, (float)_p._numW.Value) * scale, bh = Math.Max(22, (float)_p._numH.Value) * scale;
+                var rect = new RectangleF(x * scale - bw / 2f, y * scale - bh / 2f, bw, bh);
+                if (_p._numAlpha.Value > 0) g.FillRectangle(bgBrush, rect);
+                g.DrawRectangle(Pens.DimGray, rect.X, rect.Y, rect.Width, rect.Height);
+                g.DrawString(label, font, txtBrush, rect, sf);
+            }
+
+            DrawNode(_p._chkCpu.Checked, _p._txtCpuFmt.Text.Replace("{v}", "25"), _p._cpuX, _p._cpuY);
+            DrawNode(_p._chkGpu.Checked, _p._txtGpuFmt.Text.Replace("{v}", "40"), _p._gpuX, _p._gpuY);
+            DrawNode(_p._chkRam.Checked, _p._txtRamFmt.Text.Replace("{v}", "55"), _p._ramX, _p._ramY);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            float scale = Width / 480f;
+            int Hit(bool on, int x, int y) => on && Math.Abs(e.X - x * scale) < 55 && Math.Abs(e.Y - y * scale) < 28 ? 1 : 0;
+            if (Hit(_p._chkCpu.Checked, _p._cpuX, _p._cpuY) == 1) _dragTarget = 1;
+            else if (Hit(_p._chkGpu.Checked, _p._gpuX, _p._gpuY) == 1) _dragTarget = 2;
+            else if (Hit(_p._chkRam.Checked, _p._ramX, _p._ramY) == 1) _dragTarget = 3;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            if (_dragTarget == 0) return;
+            float scale = Width / 480f;
+            int nx = Math.Clamp((int)Math.Round(e.X / scale), 20, 460);
+            int ny = Math.Clamp((int)Math.Round(e.Y / scale), 20, 460);
+            if (_dragTarget == 1) { _p._cpuX = nx; _p._cpuY = ny; }
+            else if (_dragTarget == 2) { _p._gpuX = nx; _p._gpuY = ny; }
+            else if (_dragTarget == 3) { _p._ramX = nx; _p._ramY = ny; }
+            Invalidate();
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e) { if (_dragTarget != 0) { _dragTarget = 0; _p.SaveToFile(); } }
+    }
+}
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Manager\Ui\SettingsPage.cs ===
+using Gwcd.Core.Localization;
+using Gwcd.Core.Settings;
+using static Gwcd.Manager.Ui.Widgets;
+
+namespace Gwcd.Manager.Ui;
+
+/// <summary>
+/// PÃ¡gina de configuraÃ§Ãµes, mostrada no lugar da biblioteca dentro da janela principal. SÃ³ edita
+/// uma cÃ³pia: quem grava e aplica (reconverter a biblioteca, mexer no inÃ­cio automÃ¡tico, trocar o
+/// idioma) Ã© a janela principal, e sÃ³ quando o usuÃ¡rio clica em Salvar.
+/// </summary>
+internal sealed class SettingsPage : UserControl
+{
+    // Valores de cada lista, na ordem em que aparecem; os rÃ³tulos vÃªm do idioma.
+    internal static readonly int[] Rotations = [0, 90, 180, 270];
+    internal static readonly FitMode[] Fits = [FitMode.Fill, FitMode.Fit];
+    internal static readonly int[] Qualities = [AppSettings.MaxJpegQuality, AppSettings.DefaultJpegQuality, 75, 60];
+    internal static readonly CloseAction[] CloseActions = [CloseAction.KeepPlaying, CloseAction.StopAndExit];
+    internal static readonly UiLanguage[] Languages = [UiLanguage.System, .. Texts.All.Select(t => t.Language)];
+
+    internal const int FieldWidth = 340;
+    private const int HelpMaxWidth = 440;
+
+    private readonly AppSettings _original;
+    private readonly List<int> _qualityValues;
+
+    private readonly Panel _helpArea = new() { Dock = DockStyle.Fill, BackColor = Theme.Background };
+    private readonly Panel _helpBox = new() { BackColor = Theme.Panel };
+    private readonly Label _helpTitle = new() { AutoSize = true, Font = Theme.Font(10.5f, FontStyle.Bold), ForeColor = Theme.Accent };
+    private readonly Label _helpText = new() { AutoSize = true, ForeColor = Theme.Text };
+    private readonly Dictionary<Control, (string Title, string Text, Control Anchor)> _help = [];
+    private Control? _helpFor;
+
+    internal ComboBox RotationBox { get; } = new();
+    internal ComboBox FitBox { get; } = new();
+    internal ComboBox QualityBox { get; } = new();
+    internal ComboBox LanguageBox { get; } = new();
+    internal ComboBox CloseBox { get; } = new();
+
+    internal IEnumerable<ComboBox> Combos => [RotationBox, FitBox, QualityBox, LanguageBox, CloseBox];
+    internal CheckBox AutostartBox { get; } = new();
+
+    /// <summary>UsuÃ¡rio clicou em Salvar: ler <see cref="Result"/> e <see cref="StartsWithWindows"/>.</summary>
+    public event EventHandler? Saved;
+
+    /// <summary>UsuÃ¡rio clicou em Voltar (ou Esc): voltar Ã  biblioteca sem aplicar nada.</summary>
+    public event EventHandler? BackRequested;
+
+    public SettingsPage(AppSettings settings, bool startsWithWindows, Texts t)
+    {
+        _original = settings.Normalized();
+
+        // Valor editado Ã  mÃ£o no settings.json que nÃ£o estÃ¡ na lista: aparece como opÃ§Ã£o prÃ³pria,
+        // para salvar sem mexer em nada nÃ£o trocar a qualidade (e reconverter tudo) sem querer.
+        _qualityValues = [.. Qualities];
+        string[] qualityLabels = [t.QualityMax, t.QualityHigh, t.QualityMedium, t.QualityLow];
+        if (!_qualityValues.Contains(_original.JpegQuality))
+        {
+            _qualityValues.Add(_original.JpegQuality);
+            qualityLabels = [.. qualityLabels, t.QualityCustom(_original.JpegQuality)];
+        }
+
+        Dock = DockStyle.Fill;
+        BackColor = Theme.Background;
+        ForeColor = Theme.Text;
+        Font = Theme.Font(9.5f);
+
+        var body = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Left, Width = FieldWidth + 28 + 28 + SystemInformation.VerticalScrollBarWidth,
+            FlowDirection = FlowDirection.TopDown, WrapContents = false,
+            AutoScroll = true, Padding = new Padding(28, 20, 28, 20),
+        };
+
+        body.Controls.Add(new Label
+        {
+            Text = t.SettingsTitle, Font = Theme.Font(14, FontStyle.Bold), ForeColor = Theme.Text,
+            AutoSize = true, Margin = new Padding(0, 0, 0, 16),
+        });
+        // O aviso de que mudar reconverte a biblioteca fica na ajuda Ã  direita de cada campo.
+        body.Controls.Add(SectionLabel(t.SectionImage));
+        var rotationLabel = AddCombo(body, RotationBox, t.Rotation, [t.RotationNormal, "90Â°", t.RotationUpsideDown, "270Â°"]);
+        var fitLabel = AddCombo(body, FitBox, t.Fit, [t.FitFill, t.FitWhole]);
+        var qualityLabel = AddCombo(body, QualityBox, t.Quality, qualityLabels);
+
+        body.Controls.Add(SectionLabel(t.SectionApp, top: 22));
+        var languageLabel = AddCombo(body, LanguageBox, t.LanguageLabel,
+            [t.LanguageSystem, .. Texts.All.Select(l => l.NativeName)]);
+        var closeLabel = AddCombo(body, CloseBox, t.OnClose, [t.OnCloseKeepPlaying, t.OnCloseStopAndExit]);
+        AutostartBox.Text = t.Autostart;
+        AutostartBox.AutoSize = true;
+        AutostartBox.ForeColor = Theme.Text;
+        AutostartBox.Margin = new Padding(0, 14, 0, 0);
+        body.Controls.Add(AutostartBox);
+
+        // Os dois botÃµes ocupam juntos a largura exata dos campos, alinhados com eles dos dois lados.
+        const int buttonGap = 12;
+        var buttonWidth = (FieldWidth - buttonGap) / 2;
+        var back = new Button();
+        StyleButton(back, t.Back, primary: false);
+        back.Width = buttonWidth;
+        back.Margin = new Padding(0, 0, buttonGap, 0);
+        back.Click += (_, _) => GoBack();
+        var save = new Button();
+        StyleButton(save, t.Save, primary: true);
+        save.Width = FieldWidth - buttonWidth - buttonGap;
+        save.Margin = Padding.Empty;
+        save.Click += (_, _) => Saved?.Invoke(this, EventArgs.Empty);
+        var buttons = new FlowLayoutPanel
+        {
+            FlowDirection = FlowDirection.LeftToRight, WrapContents = false,
+            // Margem esquerda igual Ã  padrÃ£o das caixas de seleÃ§Ã£o, para as bordas baterem.
+            Size = new Size(FieldWidth, back.Height), Margin = new Padding(RotationBox.Margin.Left, 24, 0, 0),
+        };
+        buttons.Controls.AddRange([back, save]);
+        body.Controls.Add(buttons);
+
+        _helpBox.Controls.AddRange([_helpTitle, _helpText]);
+        _helpBox.Paint += (_, e) =>
+        {
+            using var accent = new SolidBrush(Theme.Accent);
+            e.Graphics.FillRectangle(accent, 0, 0, 3, _helpBox.Height);
+        };
+        _helpArea.Controls.Add(_helpBox);
+        _helpArea.Resize += (_, _) => LayoutHelp();
+        body.Scroll += (_, _) => LayoutHelp();
+        body.MouseWheel += (_, _) => LayoutHelp();
+
+        Controls.Add(_helpArea);
+        Controls.Add(body);
+
+        RegisterHelp(RotationBox, rotationLabel, t.Rotation, t.HelpRotation);
+        RegisterHelp(FitBox, fitLabel, t.Fit, t.HelpFit);
+        RegisterHelp(QualityBox, qualityLabel, t.Quality, t.HelpQuality);
+        RegisterHelp(LanguageBox, languageLabel, t.LanguageLabel, t.HelpLanguage);
+        RegisterHelp(CloseBox, closeLabel, t.OnClose, t.HelpOnClose);
+        RegisterHelp(AutostartBox, AutostartBox, t.Autostart, t.HelpAutostart);
+        ShowHelp(RotationBox); // nunca comeÃ§a vazia
+
+        RotationBox.SelectedIndex = Math.Max(0, Array.IndexOf(Rotations, _original.Rotation));
+        FitBox.SelectedIndex = Math.Max(0, Array.IndexOf(Fits, _original.Fit));
+        QualityBox.SelectedIndex = _qualityValues.IndexOf(_original.JpegQuality);
+        LanguageBox.SelectedIndex = Math.Max(0, Array.IndexOf(Languages, _original.Language));
+        CloseBox.SelectedIndex = Math.Max(0, Array.IndexOf(CloseActions, _original.OnClose));
+        AutostartBox.Checked = startsWithWindows;
+    }
+
+    private static Label AddCombo(FlowLayoutPanel body, ComboBox combo, string label, IEnumerable<string> items)
+    {
+        var fieldLabel = FieldLabel(label);
+        body.Controls.Add(fieldLabel);
+        StyleCombo(combo, items, FieldWidth);
+        body.Controls.Add(combo);
+        return fieldLabel;
+    }
+
+    /// <summary>As configuraÃ§Ãµes como ficaram na janela (o que nÃ£o aparece nela Ã© preservado).</summary>
+    public AppSettings Result => _original with
+    {
+        Rotation = Rotations[RotationBox.SelectedIndex],
+        Fit = Fits[FitBox.SelectedIndex],
+        JpegQuality = _qualityValues[QualityBox.SelectedIndex],
+        Language = Languages[LanguageBox.SelectedIndex],
+        OnClose = CloseActions[CloseBox.SelectedIndex],
+    };
+
+    public bool StartsWithWindows => AutostartBox.Checked;
+
+    internal string HelpTitle => _helpTitle.Text;
+    internal string HelpText => _helpText.Text;
+    internal IEnumerable<Control> FieldsWithHelp => _help.Keys;
+
+    private void RegisterHelp(Control field, Control anchor, string title, string text)
+    {
+        _help[field] = (title, text, anchor);
+        field.Enter += (_, _) => ShowHelp(field);
+    }
+
+    /// <summary>Mostra, na Ã¡rea Ã  direita, a explicaÃ§Ã£o do campo selecionado, na altura dele.</summary>
+    internal void ShowHelp(Control field)
+    {
+        var (title, text, _) = _help[field];
+        _helpFor = field;
+        _helpTitle.Text = title;
+        _helpText.Text = text;
+        LayoutHelp();
+    }
+
+    private void LayoutHelp()
+    {
+        if (_helpFor is null)
+            return;
+        const int padX = 20, padY = 14, margin = 20;
+        var width = Math.Min(HelpMaxWidth, _helpArea.ClientSize.Width - margin * 2);
+        _helpBox.Visible = width >= 200; // janela estreita demais: melhor sem ajuda que espremida
+        if (!_helpBox.Visible)
+            return;
+
+        _helpTitle.MaximumSize = _helpText.MaximumSize = new Size(width - padX * 2, 0);
+        _helpTitle.Location = new Point(padX, padY);
+        _helpText.Location = new Point(padX, _helpTitle.Bottom + 8);
+        _helpBox.Size = new Size(width, _helpText.Bottom + padY + 2);
+
+        // Alinha com o rÃ³tulo do campo (as duas colunas comeÃ§am no topo da pÃ¡gina), sem sair da Ã¡rea.
+        var anchorTop = _help[_helpFor].Anchor.Top;
+        var maxTop = Math.Max(margin, _helpArea.ClientSize.Height - _helpBox.Height - margin);
+        _helpBox.Location = new Point(margin, Math.Clamp(anchorTop, margin, maxTop));
+        _helpBox.Invalidate();
+    }
+
+    internal void GoBack() => BackRequested?.Invoke(this, EventArgs.Empty);
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData == Keys.Escape)
+        {
+            GoBack();
+            return true;
+        }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+}
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Manager\Ui\Widgets.cs ===
+namespace Gwcd.Manager.Ui;
+
+/// <summary>Controles com o visual do app, usados pela janela principal e pelas configuraÃ§Ãµes.</summary>
+internal static class Widgets
+{
+    public static Label SectionLabel(string text, int top = 0) => new()
+    {
+        Text = text, Font = Theme.Font(9, FontStyle.Bold), ForeColor = Theme.TextMuted,
+        AutoSize = true, Margin = new Padding(0, top, 0, 4),
+    };
+
+    public static Label FieldLabel(string text) => new()
+    {
+        Text = text, ForeColor = Theme.Text, AutoSize = true, Margin = new Padding(0, 10, 0, 4),
+    };
+
+    public static void StyleCombo(ComboBox combo, IEnumerable<string> items, int width = 270)
+    {
+        combo.DropDownStyle = ComboBoxStyle.DropDownList;
+        combo.FlatStyle = FlatStyle.Flat;
+        combo.BackColor = Theme.Panel;
+        combo.ForeColor = Theme.Text;
+        combo.Width = width;
+        combo.Items.AddRange(items.Cast<object>().ToArray());
+    }
+
+    public static void StyleButton(Button b, string text, bool primary)
+    {
+        b.Text = text;
+        b.FlatStyle = FlatStyle.Flat;
+        b.FlatAppearance.BorderColor = primary ? Theme.Accent : Theme.Border;
+        b.FlatAppearance.BorderSize = 1;
+        b.BackColor = primary ? Theme.Accent : Theme.Panel;
+        b.ForeColor = primary ? Color.Black : Theme.Text;
+        b.Font = Theme.Font(10, FontStyle.Bold);
+        b.Height = 38;
+        b.Width = 180;
+        b.Cursor = Cursors.Hand;
+    }
+
+    /// <summary>
+    /// Destaca um botÃ£o secundÃ¡rio como "aberto agora" (borda e texto na cor de destaque), para
+    /// mostrar em que pÃ¡gina o usuÃ¡rio estÃ¡ sem precisar desativÃ¡-lo.
+    /// </summary>
+    public static void SetActive(Button b, bool active)
+    {
+        b.FlatAppearance.BorderColor = active ? Theme.Accent : Theme.Border;
+        b.ForeColor = active ? Theme.Accent : Theme.Text;
+        b.BackColor = active ? Theme.PanelHover : Theme.Panel;
+    }
+}
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Player\Gwcd.Player.csproj ===
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!-- WinExe: roda sem janela de console. -->
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>GWCDPlayer</AssemblyName>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- TambÃ©m Ã© o Ã­cone da Ãrea de NotificaÃ§Ã£o (TrayIcon lÃª o do prÃ³prio executÃ¡vel). -->
+    <ApplicationIcon>..\..\assets\gwcd.ico</ApplicationIcon>
+
+    <!-- ExecutÃ¡vel nativo, sem runtime .NET carregado: poucos MB de RAM. -->
+    <PublishAot>true</PublishAot>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <UseSystemResourceKeys>true</UseSystemResourceKeys>
+    <OptimizationPreference>Size</OptimizationPreference>
+    <StackTraceSupport>false</StackTraceSupport>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Gwcd.Core\Gwcd.Core.csproj" />
+  </ItemGroup>
+
+  
+</Project>
+
+
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Player\HwOverlay.cs ===
+using System.Globalization;
+using System.Runtime.InteropServices;
+using Gwcd.Core.Protocol;
+
+namespace Gwcd.Player;
+
+internal static unsafe partial class HwOverlay
+{
+    public static volatile bool Enabled;
+    public static volatile bool ShowFps;
+
+    private static ulong _prevIdle, _prevKernel, _prevUser;
+    private static long _lastSampleMs = -5000, _lastConfigCheckMs = -5000;
+    private static int _cpuVal, _gpuVal, _ramVal;
+    private static bool _gdipInit, _gpuInit;
+    private static nuint _gdipToken;
+    private static IntPtr _pdhQuery, _pdhCounter;
+
+    private static string _fontName = "Segoe UI";
+    private static float _fontSize = 22f, _boxWidth = 160f, _boxHeight = 46f;
+    private static bool _fontBold = true;
+    private static uint _textColor = 0xFFFFFFFF, _bgColor = 0xB4000000;
+    private static bool _cpuOn = true, _gpuOn = true, _ramOn = false;
+    private static float _cpuX = 240f, _cpuY = 90f, _gpuX = 240f, _gpuY = 390f, _ramX = 240f, _ramY = 240f;
+    private static string _cpuFmt = "CPU {v}%", _gpuFmt = "GPU {v}%", _ramFmt = "RAM {v}%";
+    private static DateTime _lastWriteTime;
+
+    public static ReadOnlySpan<byte> ProcessFrame(ReadOnlySpan<byte> jpegBytes, long nowMs)
+    {
+        if (nowMs - _lastConfigCheckMs >= 500) { _lastConfigCheckMs = nowMs; ReloadConfigIfNeeded(); }
+        if (!Enabled) return jpegBytes;
+        EnsureGdiPlus();
+        if (!_gdipInit) return jpegBytes;
+
+        if (nowMs - _lastSampleMs >= 1000)
+        {
+            _lastSampleMs = nowMs;
+            if (_cpuOn) _cpuVal = ReadCpuPercent();
+            if (_gpuOn) _gpuVal = ReadGpuPercent();
+            if (_ramOn) _ramVal = ReadRamPercent();
+        }
+        return DrawOverlayOnJpeg(jpegBytes);
+    }
+
+    private static void ReloadConfigIfNeeded()
+    {
+        string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GWCD", "overlay.txt");
+        if (!File.Exists(path)) return;
+        var writeTime = File.GetLastWriteTimeUtc(path);
+        if (writeTime == _lastWriteTime) return;
+        _lastWriteTime = writeTime;
+        byte bgAlpha = 180; string rawBgHex = "#000000";
+        foreach (var rawLine in File.ReadAllLines(path))
+        {
+            var line = rawLine.Trim();
+            if (line.Length == 0 || line.StartsWith('#') || !line.Contains('=')) continue;
+            var p = line.Split('=', 2); var k = p[0].Trim().Trim('\uFEFF').ToLowerInvariant(); var v = p[1].Trim();
+            switch (k)
+            {
+                case "ativo": Enabled = v.Equals("sim", StringComparison.OrdinalIgnoreCase) || v == "1"; break;
+                case "fonte": if (!string.IsNullOrWhiteSpace(v)) _fontName = v; break;
+                case "tamanho": if (float.TryParse(v, CultureInfo.InvariantCulture, out var sz)) _fontSize = Math.Clamp(sz, 8f, 120f); break;
+                case "negrito": _fontBold = v.Equals("sim", StringComparison.OrdinalIgnoreCase) || v == "1"; break;
+                case "largurafundo": if (float.TryParse(v, CultureInfo.InvariantCulture, out var bw)) _boxWidth = Math.Max(0f, bw); break;
+                case "alturafundo": if (float.TryParse(v, CultureInfo.InvariantCulture, out var bh)) _boxHeight = Math.Max(0f, bh); break;
+                case "cortexto": _textColor = ParseColor(v, 255, 0xFFFFFFFF); break;
+                case "corfundo": rawBgHex = v; break;
+                case "opacidadefundo": if (byte.TryParse(v, out var al)) bgAlpha = al; break;
+                case "cpuativo": _cpuOn = v.Equals("sim", StringComparison.OrdinalIgnoreCase) || v == "1"; break;
+                case "cpux": if (float.TryParse(v, CultureInfo.InvariantCulture, out var cx)) _cpuX = cx; break;
+                case "cpuy": if (float.TryParse(v, CultureInfo.InvariantCulture, out var cy)) _cpuY = cy; break;
+                case "cpufmt": _cpuFmt = v; break;
+                case "gpuativo": _gpuOn = v.Equals("sim", StringComparison.OrdinalIgnoreCase) || v == "1"; break;
+                case "gpux": if (float.TryParse(v, CultureInfo.InvariantCulture, out var gx)) _gpuX = gx; break;
+                case "gpuy": if (float.TryParse(v, CultureInfo.InvariantCulture, out var gy)) _gpuY = gy; break;
+                case "gpufmt": _gpuFmt = v; break;
+                case "ramativo": _ramOn = v.Equals("sim", StringComparison.OrdinalIgnoreCase) || v == "1"; break;
+                case "ramx": if (float.TryParse(v, CultureInfo.InvariantCulture, out var rx)) _ramX = rx; break;
+                case "ramy": if (float.TryParse(v, CultureInfo.InvariantCulture, out var ry)) _ramY = ry; break;
+                case "ramfmt": _ramFmt = v; break;
+            }
+        }
+        _bgColor = ParseColor(rawBgHex, bgAlpha, 0xB4000000);
+    }
+
+    private static uint ParseColor(string hex, byte alpha, uint fallback) { hex = hex.TrimStart('#'); return hex.Length == 6 && uint.TryParse(hex, NumberStyles.HexNumber, null, out uint rgb) ? ((uint)alpha << 24) | rgb : fallback; }
+    private static int ReadCpuPercent() { if (!GetSystemTimes(out var idle, out var kernel, out var user)) return 0; ulong i = idle.ToUInt64(), k = kernel.ToUInt64(), u = user.ToUInt64(); ulong dIdle = i - _prevIdle, dTotal = (k - _prevKernel) + (u - _prevUser); _prevIdle = i; _prevKernel = k; _prevUser = u; return dTotal == 0 ? 0 : Math.Clamp((int)Math.Round(100.0 * (dTotal - dIdle) / dTotal), 0, 100); }
+    private static int ReadRamPercent() { var mem = new MEMORYSTATUSEX { dwLength = (uint)sizeof(MEMORYSTATUSEX) }; return GlobalMemoryStatusEx(ref mem) ? (int)mem.dwMemoryLoad : 0; }
+    private static int ReadGpuPercent() { if (!_gpuInit) { _gpuInit = true; if (PdhOpenQueryW(IntPtr.Zero, IntPtr.Zero, out _pdhQuery) == 0) PdhAddEnglishCounterW(_pdhQuery, "\\GPU Engine(*engtype_3D)\\Utilization Percentage", IntPtr.Zero, out _pdhCounter); } if (_pdhQuery == IntPtr.Zero || _pdhCounter == IntPtr.Zero) return 0; PdhCollectQueryData(_pdhQuery); return PdhGetFormattedCounterValue(_pdhCounter, 0x00000200, out _, out var val) == 0 ? Math.Clamp((int)Math.Round(val.doubleValue), 0, 100) : 0; }
+    private static void EnsureGdiPlus() { if (_gdipInit) return; var input = new GdiplusStartupInput { GdiplusVersion = 1 }; if (GdiplusStartup(out _gdipToken, ref input, IntPtr.Zero) == 0) _gdipInit = true; }
+    private static ReadOnlySpan<byte> DrawOverlayOnJpeg(ReadOnlySpan<byte> srcJpeg)
+    {
+        if (!_cpuOn && !_gpuOn && !_ramOn) return srcJpeg;
+        IntPtr hMemIn = GlobalAlloc(0x0002, (nuint)srcJpeg.Length);
+        if (hMemIn == IntPtr.Zero) return srcJpeg;
+        srcJpeg.CopyTo(new Span<byte>((void*)GlobalLock(hMemIn), srcJpeg.Length));
+        GlobalUnlock(hMemIn);
+        if (CreateStreamOnHGlobal(hMemIn, true, out IntPtr stmIn) != 0) { GlobalFree(hMemIn); return srcJpeg; }
+
+        IntPtr srcBmp = IntPtr.Zero, bitmap = IntPtr.Zero, graphics = IntPtr.Zero, brushBg = IntPtr.Zero, brushTxt = IntPtr.Zero, fontFamily = IntPtr.Zero, font = IntPtr.Zero, format = IntPtr.Zero, stmOut = IntPtr.Zero; IntPtr scan0 = Marshal.AllocHGlobal(480 * 480 * 3);
+        try
+        {
+            if (GdipCreateBitmapFromStream(stmIn, out srcBmp) != 0) return srcJpeg; if (GdipCreateBitmapFromScan0(480, 480, 480 * 3, 0x00021808, scan0, out bitmap) != 0 || GdipGetImageGraphicsContext(bitmap, out graphics) != 0) return srcJpeg; GdipDrawImageRectI(graphics, srcBmp, 0, 0, 480, 480);
+            GdipSetSmoothingMode(graphics, 4); GdipSetTextRenderingHint(graphics, 4);
+
+            fixed (char* famName = _fontName) GdipCreateFontFamilyFromName(famName, IntPtr.Zero, out fontFamily);
+            if (fontFamily == IntPtr.Zero) { fixed (char* fb = "Arial") GdipCreateFontFamilyFromName(fb, IntPtr.Zero, out fontFamily); }
+            GdipCreateFont(fontFamily, _fontSize, _fontBold ? 1 : 0, 2, out font);
+            GdipCreateStringFormat(0, 0, out format); GdipSetStringFormatAlign(format, 1); GdipSetStringFormatLineAlign(format, 1);
+            if ((_bgColor >> 24) > 0 && _boxWidth > 0 && _boxHeight > 0) GdipCreateSolidFill(_bgColor, out brushBg);
+            GdipCreateSolidFill(_textColor, out brushTxt);
+
+            void DrawItem(string txt, float x, float y)
+            {
+                if (brushBg != IntPtr.Zero) GdipFillRectangle(graphics, brushBg, x - (_boxWidth / 2f), y - (_boxHeight / 2f), _boxWidth, _boxHeight);
+                float dw = _boxWidth > 0 ? _boxWidth : 240f, dh = _boxHeight > 0 ? _boxHeight : 80f;
+                var r = new RectF { X = x - (dw / 2f), Y = y - (dh / 2f), Width = dw, Height = dh };
+                fixed (char* pText = txt) GdipDrawString(graphics, pText, txt.Length, font, ref r, format, brushTxt);
+            }
+
+            if (_cpuOn) DrawItem(_cpuFmt.Replace("{v}", _cpuVal.ToString()), _cpuX, _cpuY);
+            if (_gpuOn) DrawItem(_gpuFmt.Replace("{v}", _gpuVal.ToString()), _gpuX, _gpuY);
+            if (_ramOn) DrawItem(_ramFmt.Replace("{v}", _ramVal.ToString()), _ramX, _ramY);
+
+            if (CreateStreamOnHGlobal(IntPtr.Zero, true, out stmOut) != 0) return srcJpeg;
+            Guid jpegClsid = new("557CF401-1A04-11D3-9A73-0000F81EF32E");
+            int q = 60;
+            var ep = new EncoderParams64 { Count = 1, Guid = new Guid("1D5BE4B5-FA4A-452D-9CDD-5DB35105E7EB"), NumberOfValues = 1, Type = 4, Value = (IntPtr)(&q) };
+            if (GdipSaveImageToStream(bitmap, stmOut, ref jpegClsid, (IntPtr)(&ep)) != 0 || GetHGlobalFromStream(stmOut, out IntPtr hMemOut) != 0) return srcJpeg;
+            nuint size = GlobalSize(hMemOut);
+            if ((int)size > LcdProtocol.MaxFrameBytes) return srcJpeg;
+            var result = new byte[(int)size];
+            new ReadOnlySpan<byte>((void*)GlobalLock(hMemOut), (int)size).CopyTo(result); GlobalUnlock(hMemOut);
+            return result;
+        }
+        finally
+        {
+            if (brushTxt != IntPtr.Zero) GdipDeleteBrush(brushTxt); if (brushBg != IntPtr.Zero) GdipDeleteBrush(brushBg);
+            if (font != IntPtr.Zero) GdipDeleteFont(font); if (fontFamily != IntPtr.Zero) GdipDeleteFontFamily(fontFamily);
+            if (format != IntPtr.Zero) GdipDeleteStringFormat(format); if (graphics != IntPtr.Zero) GdipDeleteGraphics(graphics);
+            if (srcBmp != IntPtr.Zero) GdipDisposeImage(srcBmp); if (bitmap != IntPtr.Zero) GdipDisposeImage(bitmap); Marshal.FreeHGlobal(scan0); if (stmOut != IntPtr.Zero) Marshal.Release(stmOut); if (stmIn != IntPtr.Zero) Marshal.Release(stmIn);
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)] private struct FILETIME { public uint dwLowDateTime, dwHighDateTime; public ulong ToUInt64() => ((ulong)dwHighDateTime << 32) | dwLowDateTime; }
+    [StructLayout(LayoutKind.Sequential)] private struct MEMORYSTATUSEX { public uint dwLength, dwMemoryLoad; public ulong ullTotalPhys, ullAvailPhys, ullTotalPageFile, ullAvailPageFile, ullTotalVirtual, ullAvailVirtual, ullAvailExtendedVirtual; }
+    [StructLayout(LayoutKind.Sequential)] private struct GdiplusStartupInput { public uint GdiplusVersion; public IntPtr DebugEventCallback; public int SuppressBackgroundThread, SuppressExternalCodecs; }
+    [StructLayout(LayoutKind.Sequential)] private struct RectF { public float X, Y, Width, Height; }
+    [StructLayout(LayoutKind.Explicit)] private struct PDH_FMT_COUNTERVALUE { [FieldOffset(0)] public uint CStatus; [FieldOffset(8)] public double doubleValue; }
+    [StructLayout(LayoutKind.Explicit, Size = 40)] private struct EncoderParams64 { [FieldOffset(0)] public ulong Count; [FieldOffset(8)] public Guid Guid; [FieldOffset(24)] public uint NumberOfValues; [FieldOffset(28)] public uint Type; [FieldOffset(32)] public IntPtr Value; }
+
+    [LibraryImport("pdh.dll")] private static partial int PdhOpenQueryW(IntPtr dataSource, IntPtr userData, out IntPtr query);
+    [LibraryImport("pdh.dll", StringMarshalling = StringMarshalling.Utf16)] private static partial int PdhAddEnglishCounterW(IntPtr query, string path, IntPtr userData, out IntPtr counter);
+    [LibraryImport("pdh.dll")] private static partial int PdhCollectQueryData(IntPtr query);
+    [LibraryImport("pdh.dll")] private static partial int PdhGetFormattedCounterValue(IntPtr counter, uint format, out uint type, out PDH_FMT_COUNTERVALUE value);
+    [LibraryImport("kernel32.dll")][return: MarshalAs(UnmanagedType.Bool)] private static partial bool GetSystemTimes(out FILETIME idle, out FILETIME kernel, out FILETIME user);
+    [LibraryImport("kernel32.dll")][return: MarshalAs(UnmanagedType.Bool)] private static partial bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
+    [LibraryImport("kernel32.dll")] private static partial IntPtr GlobalAlloc(uint uFlags, nuint dwBytes);
+    [LibraryImport("kernel32.dll")] private static partial IntPtr GlobalLock(IntPtr hMem);
+    [LibraryImport("kernel32.dll")][return: MarshalAs(UnmanagedType.Bool)] private static partial bool GlobalUnlock(IntPtr hMem);
+    [LibraryImport("kernel32.dll")] private static partial IntPtr GlobalFree(IntPtr hMem);
+    [LibraryImport("kernel32.dll")] private static partial nuint GlobalSize(IntPtr hMem);
+    [LibraryImport("ole32.dll")] private static partial int CreateStreamOnHGlobal(IntPtr hGlobal, [MarshalAs(UnmanagedType.Bool)] bool fDeleteOnRelease, out IntPtr ppstm);
+    [LibraryImport("ole32.dll")] private static partial int GetHGlobalFromStream(IntPtr pstm, out IntPtr phglobal);
+    [LibraryImport("gdiplus.dll")] private static partial int GdiplusStartup(out nuint token, ref GdiplusStartupInput input, IntPtr output);
+    [LibraryImport("gdiplus.dll")] private static partial int GdiplusCreateBitmapFromStream(IntPtr stream, out IntPtr bitmap);
+    [LibraryImport("gdiplus.dll")] private static partial int GdiplusGetImageGraphicsContext(IntPtr image, out IntPtr graphics);
+    [LibraryImport("gdiplus.dll")] private static partial int GdiplusSetSmoothingMode(IntPtr graphics, int mode);
+    [LibraryImport("gdiplus.dll")] private static partial int GdiplusSetTextRenderingHint(IntPtr graphics, int mode);
+    [LibraryImport("gdiplus.dll")] private static partial int GdiplusCreateSolidFill(uint color, out IntPtr brush);
+    [LibraryImport("gdiplus.dll")] private static partial int GdiplusFillRectangle(IntPtr graphics, IntPtr brush, float x, float y, float width, float height);
+    [LibraryImport("gdiplus.dll")] private static partial int GdiplusCreateFontFamilyFromName(char* name, IntPtr fontCollection, out IntPtr fontFamily);
+    [LibraryImport("gdiplus.dll")] private static partial int GdiplusCreateFont(IntPtr fontFamily, float emSize, int style, int unit, out IntPtr font);
+    [LibraryImport("gdiplus.dll")] private static partial int GdiplusCreateStringFormat(int formatAttributes, int language, out IntPtr format);
+    [LibraryImport("gdiplus.dll")] private static partial int GdiplusSetStringFormatAlign(IntPtr format, int align);
+    [LibraryImport("gdiplus.dll")] private static partial int GdiplusSetStringFormatLineAlign(IntPtr format, int align);
+    [LibraryImport("gdiplus.dll")] private static partial int GdiplusDrawString(IntPtr graphics, char* str, int length, IntPtr font, ref RectF layoutRect, IntPtr stringFormat, IntPtr brush);
+    [LibraryImport("gdiplus.dll")] private static partial int GdiplusDeleteBrush(IntPtr brush);
+    [LibraryImport("gdiplus.dll")] private static partial int GdiplusDeleteStringFormat(IntPtr format);
+    [LibraryImport("gdiplus.dll")] private static partial int GdiplusDeleteFont(IntPtr font);
+    [LibraryImport("gdiplus.dll")] private static partial int GdiplusDeleteFontFamily(IntPtr fontFamily);
+    [LibraryImport("gdiplus.dll")] private static partial int GdiplusDeleteGraphics(IntPtr graphics);
+    [LibraryImport("gdiplus.dll")] private static partial int GdiplusDisposeImage(IntPtr image);
+
+    [LibraryImport("gdiplus.dll")] private static partial int GdipCreateBitmapFromStream(IntPtr stream, out IntPtr bitmap);
+    [LibraryImport("gdiplus.dll")] private static partial int GdipGetImageGraphicsContext(IntPtr image, out IntPtr graphics);
+    [LibraryImport("gdiplus.dll")] private static partial int GdipSetSmoothingMode(IntPtr graphics, int mode);
+    [LibraryImport("gdiplus.dll")] private static partial int GdipSetTextRenderingHint(IntPtr graphics, int mode);
+    [LibraryImport("gdiplus.dll")] private static partial int GdipCreateSolidFill(uint color, out IntPtr brush);
+    [LibraryImport("gdiplus.dll")] private static partial int GdipFillRectangle(IntPtr graphics, IntPtr brush, float x, float y, float width, float height);
+    [LibraryImport("gdiplus.dll")] private static partial int GdipCreateFontFamilyFromName(char* name, IntPtr fontCollection, out IntPtr fontFamily);
+    [LibraryImport("gdiplus.dll")] private static partial int GdipCreateFont(IntPtr fontFamily, float emSize, int style, int unit, out IntPtr font);
+    [LibraryImport("gdiplus.dll")] private static partial int GdipCreateStringFormat(int formatAttributes, int language, out IntPtr format);
+    [LibraryImport("gdiplus.dll")] private static partial int GdipSetStringFormatAlign(IntPtr format, int align);
+    [LibraryImport("gdiplus.dll")] private static partial int GdipSetStringFormatLineAlign(IntPtr format, int align);
+    [LibraryImport("gdiplus.dll")] private static partial int GdipDrawString(IntPtr graphics, char* str, int length, IntPtr font, ref RectF layoutRect, IntPtr stringFormat, IntPtr brush);
+    [LibraryImport("gdiplus.dll")] private static partial int GdipSaveImageToStream(IntPtr image, IntPtr stream, ref Guid clsidEncoder, IntPtr encoderParams);
+    [LibraryImport("gdiplus.dll")] private static partial int GdipDeleteBrush(IntPtr brush);
+    [LibraryImport("gdiplus.dll")] private static partial int GdipDeleteStringFormat(IntPtr format);
+    [LibraryImport("gdiplus.dll")] private static partial int GdipDeleteFont(IntPtr font);
+    [LibraryImport("gdiplus.dll")] private static partial int GdipDeleteFontFamily(IntPtr fontFamily);
+    [LibraryImport("gdiplus.dll")] private static partial int GdipDeleteGraphics(IntPtr graphics);
+    [LibraryImport("gdiplus.dll")] private static partial int GdipCreateBitmapFromScan0(int width, int height, int stride, int format, IntPtr scan0, out IntPtr bitmap);
+    [LibraryImport("gdiplus.dll")] private static partial int GdipDrawImageRectI(IntPtr graphics, IntPtr image, int x, int y, int width, int height);
+    [LibraryImport("gdiplus.dll")] private static partial int GdipDisposeImage(IntPtr image);
+}
+
+
+
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Player\Program.cs ===
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using Gwcd.Core.Animation;
+using Gwcd.Core.Ipc;
+using Gwcd.Core.Localization;
+using Gwcd.Core.Player;
+using Gwcd.Core.Settings;
+using Gwcd.Core.Usb;
+
+namespace Gwcd.Player;
+
+internal static partial class Program
+{
+    private static int Main()
+    {
+        using var single = new Mutex(initiallyOwned: true, PlayerIpc.SingleInstanceMutex, out var createdNew);
+        if (!createdNew) return 0;
+
+        EnableEfficiencyMode();
+
+        using var reload = new EventWaitHandle(false, EventResetMode.AutoReset, PlayerIpc.ReloadEvent);
+        using var stop = new EventWaitHandle(false, EventResetMode.AutoReset, PlayerIpc.StopEvent);
+        var paths = AppPaths.Default;
+        Directory.CreateDirectory(paths.Root);
+
+        var texts = Texts.For(AppSettings.Load(paths.SettingsFile).Language);
+        using var tray = new TrayIcon(requestStop: () => stop.Set(), texts);
+        var host = new Host(paths, reload, stop, tray) { Texts = texts };
+        using var engine = new PlayerEngine(host);
+        engine.Run();
+        File.WriteAllText(paths.StatusFile, new PlayerStatus(PlayerState.Idle, host.Texts.PlayerExited).Serialize());
+        return 0;
+    }
+
+    private sealed class Host(AppPaths paths, WaitHandle reload, WaitHandle stop, TrayIcon tray) : IPlayerHost
+    {
+        private readonly WaitHandle[] _handles = [stop, reload];
+        private readonly Stopwatch _clock = Stopwatch.StartNew();
+
+        public long NowMs => _clock.ElapsedMilliseconds;
+        public required Texts Texts { get; set; }
+
+        public Wake Wait(int ms) => WaitHandle.WaitAny(_handles, ms) switch
+        {
+            0 => Wake.Stop,
+            1 => Wake.Reload,
+            _ => Wake.Timeout,
+        };
+
+        public void Sleep(int ms) => Thread.Sleep(ms);
+        public Gwcd.Core.Usb.IUsbPipe? OpenDevice() => WinUsbPipe.TryOpen();
+
+        public LcdAnimationReader? OpenCurrentAnimation()
+        {
+            var settings = AppSettings.Load(paths.SettingsFile);
+            tray.Texts = Texts = Texts.For(settings.Language);
+            return settings.Current is null ? null : LcdAnimationReader.Open(paths.AnimationFile(settings.Current));
+        }
+
+        public ReadOnlySpan<byte> TransformFrame(ReadOnlySpan<byte> jpeg) => HwOverlay.ProcessFrame(jpeg, NowMs);
+
+        public void ReportStatus(PlayerStatus status)
+        {
+            if (status.State == PlayerState.NoDevice && status.Message.Contains("121"))
+            {
+                try { Process.Start(new ProcessStartInfo("pnputil", "/restart-device /deviceid USB\\VID_2A55&PID_9990\\20211205") { CreateNoWindow = true, UseShellExecute = false })?.Dispose(); } catch { }
+            }
+            tray.SetStatus(status);
+            try
+            {
+                var tmp = paths.StatusFile + ".tmp";
+                File.WriteAllText(tmp, status.Serialize());
+                File.Move(tmp, paths.StatusFile, overwrite: true);
+            }
+            catch (IOException) { }
+        }
+    }
+
+    private static void EnableEfficiencyMode()
+    {
+        var state = new PowerThrottlingState { Version = 1, ControlMask = PowerThrottlingExecutionSpeed, StateMask = PowerThrottlingExecutionSpeed };
+        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, ref state, Marshal.SizeOf<PowerThrottlingState>());
+        SetPriorityClass(GetCurrentProcess(), BelowNormalPriorityClass);
+    }
+
+    private const int ProcessPowerThrottling = 4;
+    private const uint PowerThrottlingExecutionSpeed = 0x1;
+    private const uint BelowNormalPriorityClass = 0x4000;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PowerThrottlingState { public uint Version, ControlMask, StateMask; }
+
+    [LibraryImport("kernel32.dll")] private static partial IntPtr GetCurrentProcess();
+    [LibraryImport("kernel32.dll")][return: MarshalAs(UnmanagedType.Bool)] private static partial bool SetProcessInformation(IntPtr process, int infoClass, ref PowerThrottlingState info, int size);
+    [LibraryImport("kernel32.dll")][return: MarshalAs(UnmanagedType.Bool)] private static partial bool SetPriorityClass(IntPtr process, uint priorityClass);
+}
+=== D:\generic-water-cooler-screen-main\src\Gwcd.Player\TrayIcon.cs ===
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using Gwcd.Core.Ipc;
+using Gwcd.Core.Localization;
+using Gwcd.Core.Player;
+
+namespace Gwcd.Player;
+
+internal sealed unsafe partial class TrayIcon : IDisposable
+{
+    private const string WindowClass = "GWCD.PlayerTray";
+    private const string ManagerExe = "GWCD.exe";
+
+    private const uint CallbackMessage = WM_APP + 1;
+    private const uint StatusChangedMessage = WM_APP + 2;
+    private const nuint RetryTimer = 1;
+    private const uint RetryIntervalMs = 2000;
+    private const int MenuOpen = 1;
+    private const int MenuStop = 2;
+    private const int MenuOverlay = 3;
+    private const int MenuFps = 4;
+
+    private static TrayIcon? s_current;
+
+    private readonly Action _requestStop;
+    private readonly Thread _thread;
+    private readonly ManualResetEventSlim _ready = new();
+    private readonly uint _taskbarCreated;
+    private IntPtr _hwnd;
+    private IntPtr _icon;
+    private bool _ownsIcon;
+    private bool _added;
+    private volatile string _tooltip = TrayText.Tooltip(null);
+    private volatile string? _statusLine;
+    private readonly LaunchThrottle _launchThrottle = new(intervalMs: 5000);
+
+    public Texts Texts { get => Volatile.Read(ref _texts); set => Volatile.Write(ref _texts, value); }
+    private Texts _texts;
+
+    public TrayIcon(Action requestStop, Texts texts)
+    {
+        _requestStop = requestStop;
+        _texts = texts;
+        _taskbarCreated = RegisterWindowMessageW("TaskbarCreated");
+        s_current = this;
+        _thread = new Thread(MessageLoop) { IsBackground = true, Name = "Tray" };
+        _thread.Start();
+        _ready.Wait(TimeSpan.FromSeconds(5));
+    }
+
+    public void SetStatus(PlayerStatus status)
+    {
+        _tooltip = TrayText.Tooltip(status);
+        _statusLine = string.IsNullOrWhiteSpace(status.Message) ? TrayText.AppName : status.Message.ReplaceLineEndings(" ");
+        if (_hwnd != IntPtr.Zero)
+            PostMessageW(_hwnd, StatusChangedMessage, 0, 0);
+    }
+
+    public void Dispose()
+    {
+        if (_hwnd != IntPtr.Zero)
+            PostMessageW(_hwnd, WM_CLOSE, 0, 0);
+        _thread.Join(TimeSpan.FromSeconds(2));
+        _ready.Dispose();
+        s_current = null;
+    }
+
+    private void MessageLoop()
+    {
+        try
+        {
+            if (!CreateHiddenWindow())
+                return;
+            _icon = LoadAppIcon(out _ownsIcon);
+            TryAdd();
+        }
+        finally
+        {
+            _ready.Set();
+        }
+
+        MSG msg;
+        while (GetMessageW(&msg, IntPtr.Zero, 0, 0) > 0)
+        {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        if (_ownsIcon)
+            DestroyIcon(_icon);
+    }
+
+    private bool CreateHiddenWindow()
+    {
+        var instance = GetModuleHandleW(null);
+        fixed (char* className = WindowClass)
+        {
+            var wc = new WNDCLASSEXW
+            {
+                cbSize = (uint)sizeof(WNDCLASSEXW),
+                lpfnWndProc = &WndProc,
+                hInstance = instance,
+                lpszClassName = className,
+            };
+            if (RegisterClassExW(&wc) == 0)
+                return false;
+
+            _hwnd = CreateWindowExW(0, className, className, 0, 0, 0, 0, 0,
+                IntPtr.Zero, IntPtr.Zero, instance, IntPtr.Zero);
+        }
+        return _hwnd != IntPtr.Zero;
+    }
+
+    [UnmanagedCallersOnly]
+    private static IntPtr WndProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam)
+    {
+        var self = s_current;
+        if (self is null || self._hwnd != hwnd)
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+        try
+        {
+            if (self.Handle(msg, wParam, lParam))
+                return IntPtr.Zero;
+        }
+        catch (Exception)
+        {
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    private bool Handle(uint msg, IntPtr wParam, IntPtr lParam)
+    {
+        switch (msg)
+        {
+            case CallbackMessage:
+                switch ((uint)lParam)
+                {
+                    case WM_LBUTTONUP:
+                        OpenManager();
+                        break;
+                    case WM_RBUTTONUP:
+                        ShowMenu();
+                        break;
+                }
+                return true;
+
+            case StatusChangedMessage:
+                if (_added)
+                    Notify(NIM_MODIFY);
+                return true;
+
+            case WM_TIMER when (nuint)wParam == RetryTimer:
+                TryAdd();
+                return true;
+
+            case WM_CLOSE:
+                KillTimer(_hwnd, RetryTimer);
+                if (_added)
+                    Notify(NIM_DELETE);
+                _added = false;
+                DestroyWindow(_hwnd);
+                return true;
+
+            case WM_DESTROY:
+                PostQuitMessage(0);
+                return true;
+
+            default:
+                if (msg == _taskbarCreated && _taskbarCreated != 0)
+                {
+                    _added = false;
+                    TryAdd();
+                    return true;
+                }
+                return false;
+        }
+    }
+
+    private void TryAdd()
+    {
+        if (_added)
+            return;
+        _added = Notify(NIM_ADD);
+        if (_added)
+            KillTimer(_hwnd, RetryTimer);
+        else
+            SetTimer(_hwnd, RetryTimer, RetryIntervalMs, IntPtr.Zero);
+    }
+
+    private bool Notify(uint message)
+    {
+        var data = new NOTIFYICONDATAW
+        {
+            cbSize = (uint)sizeof(NOTIFYICONDATAW),
+            hWnd = _hwnd,
+            uID = 1,
+            uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage = CallbackMessage,
+            hIcon = _icon,
+        };
+        var tip = _tooltip.AsSpan();
+        tip = tip[..Math.Min(tip.Length, TrayText.MaxTooltipLength)];
+        tip.CopyTo(new Span<char>(data.szTip, 128));
+        data.szTip[tip.Length] = '\0';
+        return Shell_NotifyIconW(message, &data);
+    }
+    private void ShowMenu()
+    {
+        var menu = CreatePopupMenu();
+        if (menu == IntPtr.Zero)
+            return;
+        try
+        {
+            var t = Texts;
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, _statusLine ?? t.Starting);
+            AppendMenuW(menu, MF_SEPARATOR, 0, null);
+            AppendMenuW(menu, MF_STRING, MenuOpen, t.TrayOpen(TrayText.AppName));
+            AppendMenuW(menu, MF_STRING | (HwOverlay.Enabled ? MF_CHECKED : 0), MenuOverlay, "Monitoramento (CPU / GPU / RAM)");
+            AppendMenuW(menu, MF_STRING | (HwOverlay.ShowFps ? MF_CHECKED : 0), MenuFps, "Mostrar FPS");
+            AppendMenuW(menu, MF_STRING, MenuStop, t.TrayStopAndExit);
+            SetMenuDefaultItem(menu, MenuOpen, 0);
+
+            POINT pt;
+            GetCursorPos(&pt);
+            SetForegroundWindow(_hwnd);
+            var command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                pt.X, pt.Y, 0, _hwnd, IntPtr.Zero);
+            PostMessageW(_hwnd, WM_NULL, 0, 0);
+
+            switch (command)
+            {
+                case MenuOpen:
+                    OpenManager();
+                    break;
+                case MenuOverlay:
+                    HwOverlay.Enabled = !HwOverlay.Enabled;
+                    break;
+                case MenuStop:
+                    _requestStop();
+                    break;
+            }
+        }
+        finally
+        {
+            DestroyMenu(menu);
+        }
+    }
+
+    private void OpenManager()
+    {
+        var existing = PlayerIpc.ManagerWindowTitles.Select(title => FindWindowW(null, title))
+            .FirstOrDefault(h => h != IntPtr.Zero);
+        if (existing != IntPtr.Zero)
+        {
+            if (IsIconic(existing))
+                ShowWindow(existing, SW_RESTORE);
+            SetForegroundWindow(existing);
+            return;
+        }
+
+        var exe = Path.Combine(AppContext.BaseDirectory, ManagerExe);
+        if (!File.Exists(exe))
+            return;
+        if (!_launchThrottle.TryAcquire(Environment.TickCount64))
+            return;
+        AllowSetForegroundWindow(ASFW_ANY);
+        try
+        {
+            Process.Start(new ProcessStartInfo(exe) { UseShellExecute = false, WorkingDirectory = AppContext.BaseDirectory })?.Dispose();
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            _launchThrottle.Reset();
+        }
+    }
+
+    private static IntPtr LoadAppIcon(out bool owned)
+    {
+        IntPtr small;
+        if (Environment.ProcessPath is { } path && ExtractIconExW(path, 0, null, &small, 1) > 0 && small != IntPtr.Zero)
+        {
+            owned = true;
+            return small;
+        }
+        owned = false;
+        return LoadIconW(IntPtr.Zero, IDI_APPLICATION);
+    }
+
+    private const uint WM_NULL = 0x0000;
+    private const uint WM_DESTROY = 0x0002;
+    private const uint WM_CLOSE = 0x0010;
+    private const uint WM_TIMER = 0x0113;
+    private const uint WM_LBUTTONUP = 0x0202;
+    private const uint WM_RBUTTONUP = 0x0205;
+    private const uint WM_APP = 0x8000;
+    private const uint NIM_ADD = 0, NIM_MODIFY = 1, NIM_DELETE = 2;
+    private const uint NIF_MESSAGE = 0x1, NIF_ICON = 0x2, NIF_TIP = 0x4;
+    private const uint MF_STRING = 0x0, MF_GRAYED = 0x1, MF_CHECKED = 0x8, MF_SEPARATOR = 0x800;
+    private const uint TPM_RIGHTBUTTON = 0x2, TPM_NONOTIFY = 0x80, TPM_RETURNCMD = 0x100;
+    private const int SW_RESTORE = 9;
+    private const uint ASFW_ANY = unchecked((uint)-1);
+    private static readonly IntPtr IDI_APPLICATION = 32512;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WNDCLASSEXW { public uint cbSize, style; public delegate* unmanaged<IntPtr, uint, IntPtr, IntPtr, IntPtr> lpfnWndProc; public int cbClsExtra, cbWndExtra; public IntPtr hInstance, hIcon, hCursor, hbrBackground; public char* lpszMenuName, lpszClassName; public IntPtr hIconSm; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NOTIFYICONDATAW { public uint cbSize; public IntPtr hWnd; public uint uID, uFlags, uCallbackMessage; public IntPtr hIcon; public fixed char szTip[128]; public uint dwState, dwStateMask; public fixed char szInfo[256]; public uint uVersion; public fixed char szInfoTitle[64]; public uint dwInfoFlags; public Guid guidItem; public IntPtr hBalloonIcon; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT { public int X, Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam, lParam; public uint time; public POINT pt; public uint lPrivate; }
+
+    [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)] private static partial IntPtr GetModuleHandleW(string? name);
+    [LibraryImport("user32.dll")] private static partial ushort RegisterClassExW(WNDCLASSEXW* wc);
+    [LibraryImport("user32.dll")] private static partial IntPtr CreateWindowExW(uint exStyle, char* className, char* windowName, uint style, int x, int y, int width, int height, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
+    [LibraryImport("user32.dll")] private static partial IntPtr DefWindowProcW(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+    [LibraryImport("user32.dll")][return: MarshalAs(UnmanagedType.Bool)] private static partial bool DestroyWindow(IntPtr hwnd);
+    [LibraryImport("user32.dll")] private static partial int GetMessageW(MSG* msg, IntPtr hwnd, uint min, uint max);
+    [LibraryImport("user32.dll")][return: MarshalAs(UnmanagedType.Bool)] private static partial bool TranslateMessage(MSG* msg);
+    [LibraryImport("user32.dll")] private static partial IntPtr DispatchMessageW(MSG* msg);
+    [LibraryImport("user32.dll")][return: MarshalAs(UnmanagedType.Bool)] private static partial bool PostMessageW(IntPtr hwnd, uint msg, nint wParam, nint lParam);
+    [LibraryImport("user32.dll")] private static partial void PostQuitMessage(int exitCode);
+    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)] private static partial uint RegisterWindowMessageW(string name);
+    [LibraryImport("user32.dll")] private static partial nuint SetTimer(IntPtr hwnd, nuint id, uint elapseMs, IntPtr func);
+    [LibraryImport("user32.dll")][return: MarshalAs(UnmanagedType.Bool)] private static partial bool KillTimer(IntPtr hwnd, nuint id);
+    [LibraryImport("shell32.dll")][return: MarshalAs(UnmanagedType.Bool)] private static partial bool Shell_NotifyIconW(uint message, NOTIFYICONDATAW* data);
+    [LibraryImport("shell32.dll", StringMarshalling = StringMarshalling.Utf16)] private static partial uint ExtractIconExW(string file, int index, IntPtr* large, IntPtr* small, uint count);
+    [LibraryImport("user32.dll")] private static partial IntPtr LoadIconW(IntPtr instance, IntPtr name);
+    [LibraryImport("user32.dll")][return: MarshalAs(UnmanagedType.Bool)] private static partial bool DestroyIcon(IntPtr icon);
+    [LibraryImport("user32.dll")] private static partial IntPtr CreatePopupMenu();
+    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)][return: MarshalAs(UnmanagedType.Bool)] private static partial bool AppendMenuW(IntPtr menu, uint flags, nuint id, string? text);
+    [LibraryImport("user32.dll")][return: MarshalAs(UnmanagedType.Bool)] private static partial bool SetMenuDefaultItem(IntPtr menu, uint item, uint byPosition);
+    [LibraryImport("user32.dll")] private static partial int TrackPopupMenu(IntPtr menu, uint flags, int x, int y, int reserved, IntPtr hwnd, IntPtr rect);
+    [LibraryImport("user32.dll")][return: MarshalAs(UnmanagedType.Bool)] private static partial bool DestroyMenu(IntPtr menu);
+    [LibraryImport("user32.dll")][return: MarshalAs(UnmanagedType.Bool)] private static partial bool GetCursorPos(POINT* point);
+    [LibraryImport("user32.dll")][return: MarshalAs(UnmanagedType.Bool)] private static partial bool SetForegroundWindow(IntPtr hwnd);
+    [LibraryImport("user32.dll")][return: MarshalAs(UnmanagedType.Bool)] private static partial bool AllowSetForegroundWindow(uint processId);
+    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)] private static partial IntPtr FindWindowW(string? className, string? windowName);
+    [LibraryImport("user32.dll")][return: MarshalAs(UnmanagedType.Bool)] private static partial bool IsIconic(IntPtr hwnd);
+    [LibraryImport("user32.dll")][return: MarshalAs(UnmanagedType.Bool)] private static partial bool ShowWindow(IntPtr hwnd, int command);
+}
+
