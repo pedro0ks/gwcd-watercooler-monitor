@@ -1,2 +1,6 @@
 ﻿bin/
 obj/
+_pub_player_new/
+_gwcd_safe/
+**/bin/
+**/obj/

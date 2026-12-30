@@ -1,4 +1,4 @@
-﻿using System.Globalization;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using Gwcd.Core.Protocol;
 
@@ -38,6 +38,7 @@ internal static unsafe partial class HwOverlay
             if (_cpuOn) _cpuVal = ReadCpuPercent();
             if (_gpuOn) _gpuVal = ReadGpuPercent();
             if (_ramOn) _ramVal = ReadRamPercent();
+            SampleExtendedSensors();
         }
         return DrawOverlayOnJpeg(jpegBytes);
     }
@@ -78,6 +79,7 @@ internal static unsafe partial class HwOverlay
                 case "ramx": if (float.TryParse(v, CultureInfo.InvariantCulture, out var rx)) _ramX = rx; break;
                 case "ramy": if (float.TryParse(v, CultureInfo.InvariantCulture, out var ry)) _ramY = ry; break;
                 case "ramfmt": _ramFmt = v; break;
+                default: ApplyOverlayKey(k, v); break;
             }
         }
         _bgColor = ParseColor(rawBgHex, bgAlpha, 0xB4000000);
@@ -90,7 +92,7 @@ internal static unsafe partial class HwOverlay
     private static void EnsureGdiPlus() { if (_gdipInit) return; var input = new GdiplusStartupInput { GdiplusVersion = 1 }; if (GdiplusStartup(out _gdipToken, ref input, IntPtr.Zero) == 0) _gdipInit = true; }
     private static ReadOnlySpan<byte> DrawOverlayOnJpeg(ReadOnlySpan<byte> srcJpeg)
     {
-        if (!_cpuOn && !_gpuOn && !_ramOn) return srcJpeg;
+        if (!_cpuOn && !_gpuOn && !_ramOn && !HasAnyExtendedEnabled()) return srcJpeg;
         IntPtr hMemIn = GlobalAlloc(0x0002, (nuint)srcJpeg.Length);
         if (hMemIn == IntPtr.Zero) return srcJpeg;
         srcJpeg.CopyTo(new Span<byte>((void*)GlobalLock(hMemIn), srcJpeg.Length));
@@ -120,7 +122,51 @@ internal static unsafe partial class HwOverlay
 
             if (_cpuOn) DrawItem(_cpuFmt.Replace("{v}", _cpuVal.ToString()), _cpuX, _cpuY);
             if (_gpuOn) DrawItem(_gpuFmt.Replace("{v}", _gpuVal.ToString()), _gpuX, _gpuY);
-            if (_ramOn) DrawItem(_ramFmt.Replace("{v}", _ramVal.ToString()), _ramX, _ramY);
+                        if (_ramOn) DrawItem(_ramFmt.Replace("{v}", _ramVal.ToString()), _ramX, _ramY);
+            DrawExtendedSensors(graphics, (txt, x, y, fam, sz, col) =>
+        {
+            if (string.IsNullOrEmpty(txt)) return;
+            IntPtr ff = IntPtr.Zero, fn = IntPtr.Zero, br = IntPtr.Zero;
+            try
+            {
+                var r = new RectF { X = x - 65f, Y = y - 22f, Width = 130f, Height = 44f };
+                bool famOk = false; unsafe { fixed (char* pFam = fam) { famOk = GdipCreateFontFamilyFromName(pFam, IntPtr.Zero, out ff) == 0 && ff != IntPtr.Zero; } } if (famOk)
+                {
+                    if (GdipCreateFont(ff, sz > 0 ? sz : 18f, 1, 2, out fn) == 0 && fn != IntPtr.Zero)
+                    {
+                        if (GdipCreateSolidFill(col, out br) == 0 && br != IntPtr.Zero)
+                        {
+                            IntPtr sf = IntPtr.Zero;
+                            try
+                            {
+                                GdipCreateStringFormat(0, 0, out sf);
+                                if (sf != IntPtr.Zero)
+                                {
+                                    GdipSetStringFormatAlign(sf, 1);
+                                    GdipSetStringFormatLineAlign(sf, 1);
+                                }
+                                var box = new RectF { X = x - 75f, Y = y - 24f, Width = 150f, Height = 48f };
+                                unsafe
+                                {
+                                    fixed (char* p = txt)
+                                    {
+                                        GdipDrawString(graphics, p, txt.Length, fn, ref box, sf, br);
+                                    }
+                                }
+                            }
+                            finally
+                            {
+                                if (sf != IntPtr.Zero) GdipDeleteStringFormat(sf);
+                            }
+                            GdipDeleteBrush(br);
+                        }
+                        GdipDeleteFont(fn);
+                    }
+                    GdipDeleteFontFamily(ff);
+                }
+            }
+            catch { }
+        });
 
             if (CreateStreamOnHGlobal(IntPtr.Zero, true, out stmOut) != 0) return srcJpeg;
             Guid jpegClsid = new("557CF401-1A04-11D3-9A73-0000F81EF32E");
@@ -203,7 +249,24 @@ internal static unsafe partial class HwOverlay
     [LibraryImport("gdiplus.dll")] private static partial int GdipCreateBitmapFromScan0(int width, int height, int stride, int format, IntPtr scan0, out IntPtr bitmap);
     [LibraryImport("gdiplus.dll")] private static partial int GdipDrawImageRectI(IntPtr graphics, IntPtr image, int x, int y, int width, int height);
     [LibraryImport("gdiplus.dll")] private static partial int GdipDisposeImage(IntPtr image);
+private static DateTime _lastExtSample = DateTime.MinValue;
+    private static void SampleExtendedSensors()
+    {
+        if (!HasAnyExtendedEnabled()) return;
+        if ((DateTime.UtcNow - _lastExtSample).TotalMilliseconds < 900) return;
+        _lastExtSample = DateTime.UtcNow;
+        try
+        {
+            var nv = HwSensors.ReadNvidiaGpu();
+            SetExtendedValues(nv.PowerW, nv.TempC, HwSensors.ReadCpuTempC());
+        }
+        catch { }
+    }
+    private static void DrawExtendedSensors(IntPtr graphics, Action<string, float, float, string, float, uint> drawItem)
+    {
+        if (!HasAnyExtendedEnabled()) return;
+        DrawExtended((txt, x, y, fn, sz, col) => drawItem(txt, x, y, string.IsNullOrWhiteSpace(fn) ? "Segoe UI" : fn, sz, col));
+    }
 }
-
 
 
